@@ -1,0 +1,104 @@
+RenkuMobileOS: a setting to hide the pointer for every app. app_server
+only tracks a hide level per app (the active app decides), so a touch
+screen could not do without the pointer: AS_SET_POINTER_SHOWN masks the
+cursor in HWInterface whatever the apps ask for. RenkuShell sends it from
+its debug setting.
+
+--- a/headers/private/app/ServerProtocol.h
++++ b/headers/private/app/ServerProtocol.h
+@@ -368,6 +368,9 @@
+ 	AS_VIEW_CLIP_TO_RECT,
+ 	AS_VIEW_CLIP_TO_SHAPE,
+ 
++	// RenkuMobileOS: show or hide the pointer for every app (bool)
++	AS_SET_POINTER_SHOWN,
++
+ 	AS_LAST_CODE
+ };
+ 
+--- a/src/servers/app/drawing/HWInterface.h
++++ b/src/servers/app/drawing/HWInterface.h
+@@ -113,6 +113,8 @@
+ 	virtual	void				SetCursor(ServerCursor* cursor);
+ 	virtual	void				SetCursorVisible(bool visible);
+ 			bool				IsCursorVisible();
++			// RenkuMobileOS: a touch screen can do without the pointer
++			void				SetPointerShown(bool shown);
+ 	virtual	void				ObscureCursor();
+ 	virtual	void				MoveCursorTo(float x, float y);
+ 			BPoint				CursorPosition();
+@@ -235,6 +237,8 @@
+ 			ServerCursorReference
+ 								fCursorAndDragBitmap;
+ 			bool				fCursorVisible;
++			bool				fCursorWanted;
++			bool				fPointerShown;
+ 			bool				fCursorObscured;
+ 			bool				fHardwareCursorEnabled;
+ 			BPoint				fCursorLocation;
+--- a/src/servers/app/drawing/HWInterface.cpp
++++ b/src/servers/app/drawing/HWInterface.cpp
+@@ -48,6 +48,8 @@
+ 	fDragBitmapOffset(0, 0),
+ 	fCursorAndDragBitmap(NULL),
+ 	fCursorVisible(false),
++	fCursorWanted(false),
++	fPointerShown(true),
+ 	fCursorObscured(false),
+ 	fHardwareCursorEnabled(false),
+ 	fCursorLocation(0, 0),
+@@ -165,6 +167,8 @@
+ void
+ HWInterface::SetCursorVisible(bool visible)
+ {
++	fCursorWanted = visible;
++	visible = visible && fPointerShown;
+ 	if (!LockParallelAccess())
+ 		return;
+ 	if (!fFloatingOverlaysLock.Lock()) {
+@@ -197,6 +201,17 @@
+ }
+ 
+ 
++/*!	RenkuMobileOS: hides the pointer whatever the apps ask for while
++	\a shown is false.
++*/
++void
++HWInterface::SetPointerShown(bool shown)
++{
++	fPointerShown = shown;
++	SetCursorVisible(fCursorWanted);
++}
++
++
+ bool
+ HWInterface::IsCursorVisible()
+ {
+--- a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
++++ b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
+@@ -1320,7 +1320,7 @@
+ 
+ 	if (fHardwareCursorEnabled && LockExclusiveAccess()) {
+ 		if (fAccShowCursor != NULL)
+-				fAccShowCursor(visible);
++				fAccShowCursor(visible && fPointerShown);
+ 		else
+ 			fHardwareCursorEnabled = false;
+ 
+--- a/src/servers/app/ServerApp.cpp
++++ b/src/servers/app/ServerApp.cpp
+@@ -1040,6 +1040,14 @@
+ 			break;
+ 		}
+ 
++		case AS_SET_POINTER_SHOWN:
++		{
++			bool shown;
++			if (link.Read<bool>(&shown) == B_OK)
++				fDesktop->HWInterface()->SetPointerShown(shown);
++			break;
++		}
++
+ 		case AS_OBSCURE_CURSOR:
+ 		{
+ 			STRACE(("ServerApp %s: Obscure Cursor\n", Signature()));

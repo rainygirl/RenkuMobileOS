@@ -1,0 +1,66 @@
+RenkuMobileOS: bluetooth_server answers Set Event Mask and Write Simple
+Pairing Mode (bt_a2dp turns Secure Simple Pairing on before it connects a
+headset), tells whether a remote device's link is up and encrypted,
+no longer blocks forever on SDP to a device that does not answer, and
+does not query SDP while encryption is being switched on.
+
+diff --git a/src/servers/bluetooth/BluetoothServer.cpp b/src/servers/bluetooth/BluetoothServer.cpp
+index 1ce2a85128..c33f834ccb 100644
+--- a/src/servers/bluetooth/BluetoothServer.cpp
++++ b/src/servers/bluetooth/BluetoothServer.cpp
+@@ -280,6 +280,10 @@ void BluetoothServer::MessageReceived(BMessage* message)
+ 					sizeof(rd->classOfDevice));
+ 				device.AddUInt16("clock_offset", rd->clock_offset);
+ 				device.AddUInt8("pscan_rep_mode", rd->pscan_rep_mode);
++				// RenkuMobileOS: whether the link is up and encrypted, for
++				// bt_a2dp to open its channel once pairing is done
++				device.AddInt32("conn_state", rd->conn_state);
++				device.AddBool("encrypted", rd->encryption_enabled != 0);
+ 
+ 				reply.AddMessage("remote", &device);
+ 			}
+diff --git a/src/servers/bluetooth/LocalDeviceImpl.cpp b/src/servers/bluetooth/LocalDeviceImpl.cpp
+index 79e0c55cff..19277486e8 100644
+--- a/src/servers/bluetooth/LocalDeviceImpl.cpp
++++ b/src/servers/bluetooth/LocalDeviceImpl.cpp
+@@ -869,6 +869,9 @@ LocalDeviceImpl::CommandComplete(struct hci_ev_cmd_complete* event,
+ 		case PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_WRITE_CA_TIMEOUT):
+ 		case PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_WRITE_AUTH_ENABLE):
+ 		case PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_WRITE_LOCAL_NAME):
++		// Set Event Mask, Write Simple Pairing Mode (RenkuMobileOS bt_a2dp)
++		case PACK_OPCODE(OGF_CONTROL_BASEBAND, 0x0001):
++		case PACK_OPCODE(OGF_CONTROL_BASEBAND, 0x0056):
+ 		case PACK_OPCODE(OGF_VENDOR_CMD, OCF_WRITE_BCM2035_BDADDR):
+ 		{
+ 			reply.AddUInt8("status", *(uint8*)(event + 1));
+@@ -1868,7 +1871,11 @@ LocalDeviceImpl::AuthComplete(struct hci_ev_auth_complete* eventData, BMessage*
+ 		ServerRemoteDevice* rd = RemoteDeviceByHandle(eventData->handle);
+ 
+ 		SetConnEncryption(rd->handle, true);
+-		((BluetoothServer*)be_app)->DiscoverServices(rd);
++		// RenkuMobileOS: no SDP query here. It went out while encryption
++		// was being switched on, a headset (SANGEAN WR-7) then answered no
++		// channel request at all, and dropped the link a minute later;
++		// bt_a2dp opens its channel itself once the link is encrypted.
++		// ((BluetoothServer*)be_app)->DiscoverServices(rd);
+ 	} else {
+ 		TRACE_BT("LocalDeviceImpl: Authentication Failed for handle %d with status 0x%02x\n",
+ 			handle, status);
+diff --git a/src/servers/bluetooth/SDPClient.cpp b/src/servers/bluetooth/SDPClient.cpp
+index 16f795058d..c5393f87bf 100644
+--- a/src/servers/bluetooth/SDPClient.cpp
++++ b/src/servers/bluetooth/SDPClient.cpp
+@@ -39,6 +39,13 @@ SDPClient::Start()
+ 
+ 	fClientSocket = socket(PF_BLUETOOTH, SOCK_SEQPACKET, BLUETOOTH_PROTO_L2CAP);
+ 
++	// RenkuMobileOS: this runs on the HCI event thread; with the default
++	// (infinite) timeouts a device that does not answer blocked connect()
++	// and close() and so every later event, encryption change included
++	timeval limit = { 5, 0 };
++	setsockopt(fClientSocket, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof(limit));
++	setsockopt(fClientSocket, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
++
+ 	status = connect(fClientSocket, (sockaddr*)&fSockAddrL2cap, sizeof(sockaddr_l2cap));
+ 	if (status < 0) {
+ 		TRACE_BT("SDP: Could not connect client socket (%s)...\n", strerror(status));

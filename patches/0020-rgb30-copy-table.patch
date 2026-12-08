@@ -1,0 +1,65 @@
+--- a/src/servers/app/drawing/HWInterface.h	2026-12-08 11:13:44
++++ b/src/servers/app/drawing/HWInterface.h	2026-12-08 11:13:45
+@@ -242,6 +242,10 @@
+ 			// RenkuMobileOS: brightness done on the copy to the screen, for
+ 			// displays without a brightness control (256: full)
+ 			uint32				fSoftwareBrightness;
++			// B_RGB30 front buffers: each 8 bit channel, already 10 bits at
++			// the software brightness, in place (red, green, blue)
++	mutable	uint32				fChannelTable[3][256];
++	mutable	uint32				fChannelTableScale;
+ 			bool				fCursorObscured;
+ 			bool				fHardwareCursorEnabled;
+ 			BPoint				fCursorLocation;
+--- a/src/servers/app/drawing/HWInterface.cpp	2026-12-08 11:13:45
++++ b/src/servers/app/drawing/HWInterface.cpp	2026-12-08 11:13:45
+@@ -51,6 +51,7 @@
+ 	fCursorWanted(false),
+ 	fPointerShown(true),
+ 	fSoftwareBrightness(256),
++	fChannelTableScale(0),
+ 	fCursorObscured(false),
+ 	fHardwareCursorEnabled(false),
+ 	fCursorLocation(0, 0),
+@@ -712,20 +713,30 @@
+ 		case B_RGB30:
+ 		{
+ 			dst += y * dstBPR + x * 4;
+-			// 8 to 10 bits per channel, at the software brightness
++			// 8 to 10 bits per channel, at the software brightness: from a
++			// table, as this runs for every pixel that changes on screen
+ 			uint32 scale = fSoftwareBrightness;
++			if (fChannelTableScale != scale) {
++				for (uint32 i = 0; i < 256; i++) {
++					uint32 value = (i * 1023 * scale) / (255 * 256);
++					fChannelTable[0][i] = value;
++					fChannelTable[1][i] = value << 10;
++					fChannelTable[2][i] = value << 20;
++				}
++				fChannelTableScale = scale;
++			}
++			const uint32* red = fChannelTable[0];
++			const uint32* green = fChannelTable[1];
++			const uint32* blue = fChannelTable[2];
++			int32 count = right - x + 1;
+ 			for (; y <= bottom; y++) {
+-				uint32* srcHandle = (uint32*)dst;
+-				uint32* dstHandle = (uint32*)src;
+-				for (int32 left = x; left <= right; left++, srcHandle++, dstHandle++) {
+-					uint32 r = (*dstHandle) & 0xff;
+-					uint32 g = (*dstHandle >> 8) & 0xff;
+-					uint32 b = (*dstHandle >> 16) & 0xff;
+-					*srcHandle = ((r * 1023 * scale) / (255 * 256))
+-						| (((g * 1023 * scale) / (255 * 256)) << 10)
+-						| (((b * 1023 * scale) / (255 * 256)) << 20);
++				const uint32* in = (const uint32*)src;
++				uint32* out = (uint32*)dst;
++				for (int32 i = 0; i < count; i++) {
++					uint32 pixel = in[i];
++					out[i] = red[pixel & 0xff] | green[(pixel >> 8) & 0xff]
++						| blue[(pixel >> 16) & 0xff];
+ 				}
+-
+ 				src += srcBPR;
+ 				dst += dstBPR;
+ 			}

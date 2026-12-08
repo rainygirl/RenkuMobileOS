@@ -1,0 +1,59 @@
+diff --git a/build/jam/images/definitions/minimum b/build/jam/images/definitions/minimum
+--- a/build/jam/images/definitions/minimum
++++ b/build/jam/images/definitions/minimum
+@@ -309,6 +309,21 @@ SYSTEM_ADD_ONS_MEDIA =
+ 	mixer.media_addon
+ ;
+ 
++# RenkuMobileOS: Bluetooth (apple_bt on UART1), and the system sound to
++# Bluetooth headphones and speakers (bt_a2dp, btaudio)
++if $(RENKU_MOBILE) = 1 {
++	SYSTEM_SERVERS += bluetooth_server ;
++	SYSTEM_NETWORK_PROTOCOLS += bluetooth l2cap ;
++	SYSTEM_BT_STACK = hci btCoreData ;
++	SYSTEM_ADD_ONS_MEDIA += bt_a2dp.media_addon ;
++
++	local renkuBluetoothLaunch = <data!renkumobile>bluetooth_server_launch ;
++	SEARCH on $(renkuBluetoothLaunch)
++		= [ FDirName $(HAIKU_TOP) data renkumobile ] ;
++	AddFilesToHaikuImage home config settings launch : $(renkuBluetoothLaunch)
++		: bluetooth_server ;
++}
++
+ SYSTEM_ADD_ONS_MEDIA_PLUGINS =  ;
+ 
+ SYSTEM_ADD_ONS_PRINT = ;
+diff --git a/build/jam/packages/Haiku b/build/jam/packages/Haiku
+--- a/build/jam/packages/Haiku
++++ b/build/jam/packages/Haiku
+@@ -192,6 +192,11 @@ AddDriversToPackage audio old :
+ 	$(SYSTEM_ADD_ONS_DRIVERS_AUDIO_OLD) ;
+ AddDriversToPackage bluetooth h2 :
+ 	$(SYSTEM_ADD_ONS_DRIVERS_BT_H2) ;
++if $(RENKU_MOBILE) = 1 {
++	AddDriversToPackage bluetooth h4 : apple_bt@arm64 ;
++	AddLibrariesToPackage lib : [ MultiArchDefaultGristFiles libbluetooth.so ] ;
++	AddFilesToPackage bin : btaudio ;
++}
+ AddDriversToPackage midi :
+ 	$(SYSTEM_ADD_ONS_DRIVERS_MIDI) ;
+ AddDriversToPackage bus :
+diff --git a/src/add-ons/kernel/drivers/bluetooth/Jamfile b/src/add-ons/kernel/drivers/bluetooth/Jamfile
+--- a/src/add-ons/kernel/drivers/bluetooth/Jamfile
++++ b/src/add-ons/kernel/drivers/bluetooth/Jamfile
+@@ -1,3 +1,4 @@
+ SubDir HAIKU_TOP src add-ons kernel drivers bluetooth ; 
+ 
+ SubInclude HAIKU_TOP src add-ons kernel drivers bluetooth h2 ;
++SubInclude HAIKU_TOP src add-ons kernel drivers bluetooth h4 ;
+diff --git a/src/add-ons/media/media-add-ons/Jamfile b/src/add-ons/media/media-add-ons/Jamfile
+--- a/src/add-ons/media/media-add-ons/Jamfile
++++ b/src/add-ons/media/media-add-ons/Jamfile
+@@ -3,6 +3,7 @@ SubDir HAIKU_TOP src add-ons media media-add-ons ;
+ # SubInclude HAIKU_TOP src add-ons media media-add-ons demultiplexer ;
+ SubInclude HAIKU_TOP src add-ons media media-add-ons dvb ;
+ SubInclude HAIKU_TOP src add-ons media media-add-ons equalizer ;
++SubInclude HAIKU_TOP src add-ons media media-add-ons bt_a2dp ;
+ SubInclude HAIKU_TOP src add-ons media media-add-ons esound_sink ;
+ SubInclude HAIKU_TOP src add-ons media media-add-ons firewire_dv ;
+ SubInclude HAIKU_TOP src add-ons media media-add-ons mixer ;

@@ -1,0 +1,10 @@
+SubDir HAIKU_TOP src add-ons kernel drivers audio apple_speaker ;
+
+# RenkuMobileOS: iPhone X top speaker (MCA2A -> CS42L75 -> CS35L26)
+
+UsePrivateKernelHeaders ;
+UsePrivateHeaders audio ;
+
+KernelAddon apple_speaker :
+	apple_speaker.cpp
+	;

@@ -1,0 +1,69 @@
+SubDir HAIKU_TOP src system boot platform m1n1 ;
+
+# RenkuMobileOS: the EFI loader on top of a minimal UEFI environment, started
+# as an arm64 Linux Image by m1n1 (iPhone X) or QEMU -kernel.
+
+SubDirHdrs $(HAIKU_TOP) src system boot platform efi ;
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel partitioning_systems gpt ;
+
+UsePrivateHeaders [ FDirName graphics common ] ;
+UsePrivateHeaders [ FDirName interface ] ;
+UsePrivateHeaders [ FDirName kernel boot ] ;
+UsePrivateHeaders [ FDirName kernel platform ] ;
+UsePrivateHeaders [ FDirName kernel boot platform efi ] ;
+UsePrivateHeaders [ FDirName kernel boot arch $(TARGET_KERNEL_ARCH_DIR) ] ;
+UseLibraryHeaders [ FDirName libfdt ] ;
+UseBuildFeatureHeaders zlib ;
+
+{
+	local defines = _BOOT_PLATFORM_EFI _BOOT_PLATFORM_M1N1 _BOOT_FDT_SUPPORT ;
+	defines = [ FDefines $(defines) ] ;
+	SubDirCcFlags $(defines) -mstrict-align ;
+	SubDirC++Flags $(defines) -fno-rtti -mstrict-align ;
+	SubDirAsFlags $(defines) ;
+}
+
+local efiSources =
+	start.cpp
+	console.cpp
+	cpu.cpp
+	video.cpp
+	debug.cpp
+	mmu.cpp
+	network.cpp
+	heap.cpp
+	acpi.cpp
+	timer.cpp
+	menu.cpp
+	devices.cpp
+	quirks.cpp
+	smp.cpp
+	serial.cpp
+	load_options.cpp
+	dtb.cpp
+	;
+
+local platform ;
+for platform in [ MultiBootSubDirSetup m1n1 ] {
+	on $(platform) {
+		BootMergeObject boot_platform_m1n1.o :
+			crt0-m1n1-arm64.S
+			m1n1_firmware.cpp
+			$(efiSources)
+			decode_edid.c
+			: :
+			[ MultiBootGristFiles boot_fdt.a ]
+			boot_platform_generic_m1n1.a
+			boot_platform_m1n1_arch.o
+		;
+
+		Includes [ FGristFiles m1n1_firmware.cpp ]
+			: [ BuildFeatureAttribute zlib : headers ] ;
+		SEARCH on [ FGristFiles $(efiSources) ]
+			= [ FDirName $(HAIKU_TOP) src system boot platform efi ] ;
+		SEARCH on [ FGristFiles decode_edid.c ]
+			= [ FDirName $(HAIKU_TOP) src add-ons accelerants common ] ;
+	}
+}
+
+SubInclude HAIKU_TOP src system boot platform m1n1 arch ;

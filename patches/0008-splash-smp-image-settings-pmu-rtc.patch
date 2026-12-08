@@ -1,0 +1,301 @@
+RenkuMobileOS: boot splash at 2x with a progress bar, skip CPUs without a
+release address, packagefs block list and UTC clock setting for the image,
+Apple PMU real-time clock.
+
+--- a/build/jam/images/definitions/minimum
++++ b/build/jam/images/definitions/minimum
+@@ -191,6 +191,17 @@
+ 	SYSTEM_APPS = Terminal ;
+ 	DESKBAR_APPLICATIONS = Terminal ;
+ 	DESKBAR_DESKTOP_APPLETS = ;
++
++	# packagefs block list for the PC drivers the phone has no hardware for
++	local renkuPackageSettings = <data!renkumobile>packages ;
++	SEARCH on $(renkuPackageSettings)
++		= [ FDirName $(HAIKU_TOP) data renkumobile ] ;
++	AddFilesToHaikuImage system settings : $(renkuPackageSettings) ;
++	# the PMU clock counts UTC
++	local renkuRtcSettings = <data!renkumobile>RTC_time_settings ;
++	SEARCH on $(renkuRtcSettings)
++		= [ FDirName $(HAIKU_TOP) data renkumobile ] ;
++	AddFilesToHaikuImage home config settings : $(renkuRtcSettings) ;
+ }
+ 
+ 
+--- a/headers/private/kernel/boot/platform/generic/video_blitter.h
++++ b/headers/private/kernel/boot/platform/generic/video_blitter.h
+@@ -178,6 +178,83 @@
+ }
+ 
+ 
++static void blit(const BlitParameters& params, int32 depth);
++
++
++/*!	RenkuMobileOS: blit() with every source pixel drawn as a scale x scale
++	square, for screens like the iPhone X's (1125 x 2436). The source is
++	24 bit (B, G, R) as for blit15/16/24/30/32; 8 bit drawing stays unscaled.
++*/
++static void
++blit_scaled(const BlitParameters& params, int32 depth, int32 scale)
++{
++	int32 bytes;
++	switch (depth) {
++		case 15:
++		case 16:
++			bytes = 2;
++			break;
++		case 24:
++			bytes = 3;
++			break;
++		case 30:
++		case 32:
++			bytes = 4;
++			break;
++		default:
++			scale = 1;
++			bytes = 0;
++			break;
++	}
++	if (scale <= 1) {
++		blit(params, depth);
++		return;
++	}
++
++	for (int32 y = params.fromTop; y < params.fromBottom; y++) {
++		const uint8* row = params.from
++			+ (params.fromWidth * y + params.fromLeft) * 3;
++		for (int32 sy = 0; sy < scale; sy++) {
++			uint8* dst = params.to + params.toBytesPerRow
++					* (params.toTop + (y - params.fromTop) * scale + sy)
++				+ bytes * params.toLeft;
++			const uint8* src = row;
++			for (int32 x = params.fromLeft; x < params.fromRight; x++) {
++				uint32 b = src[0], g = src[1], r = src[2];
++				uint32 pixel;
++				switch (depth) {
++					case 15:
++						pixel = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
++						break;
++					case 16:
++						pixel = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
++						break;
++					case 30:
++						pixel = ((r * 1023 / 255) << 20)
++							| ((g * 1023 / 255) << 10) | (b * 1023 / 255);
++						break;
++					default:
++						pixel = (r << 16) | (g << 8) | b;
++						break;
++				}
++				for (int32 sx = 0; sx < scale; sx++) {
++					if (bytes == 2)
++						*(uint16*)dst = pixel;
++					else if (bytes == 3) {
++						dst[0] = b;
++						dst[1] = g;
++						dst[2] = r;
++					} else
++						*(uint32*)dst = pixel;
++					dst += bytes;
++				}
++				src += 3;
++			}
++		}
++	}
++}
++
++
+ static void
+ blit(const BlitParameters& params, int32 depth)
+ {
+--- a/headers/private/kernel/boot/platform/generic/video_splash.h
++++ b/headers/private/kernel/boot/platform/generic/video_splash.h
+@@ -28,15 +28,31 @@
+ }
+ 
+ 
++/*!	RenkuMobileOS: high density screens (the iPhone X's is 1125 pixels
++	wide) draw the boot icons at twice their size.
++*/
++static inline int
++splash_icons_scale(uint32 screenWidth, uint32 screenHeight)
++{
++	if (screenWidth >= 1080 && screenWidth >= kSplashIconsWidth * 2u
++		&& screenHeight >= kSplashIconsHeight * 2u)
++		return 2;
++	return 1;
++}
++
++
++/*!	Screen size and position of the icons, scaled by splash_icons_scale().
++*/
+ void
+ compute_splash_icons_placement(uint32 screenWidth, uint32 screenHeight,
+ 	int& width, int& height, int& x, int& y)
+ {
+ 	// RenkuMobileOS: no logo, only the seven boot icons, centered.
+ 	uint16 iconsHalfHeight = kSplashIconsHeight / 2;
++	int scale = splash_icons_scale(screenWidth, screenHeight);
+ 
+-	width = min_c(kSplashIconsWidth, screenWidth);
+-	height = min_c(uint32(iconsHalfHeight), screenHeight);
++	width = min_c(uint32(kSplashIconsWidth * scale), screenWidth);
++	height = min_c(uint32(iconsHalfHeight * scale), screenHeight);
+ 
+ 	x = (screenWidth - width) / 2;
+ 	y = (screenHeight - height) / 2;
+--- a/src/system/boot/platform/efi/arch/arm64/arch_smp.cpp
++++ b/src/system/boot/platform/efi/arch/arm64/arch_smp.cpp
+@@ -245,7 +245,15 @@
+ 		sCpuEnableMethod = CpuEnableMethod::SpinTable;
+ 		uint64* releaseAddr = (uint64*)fdt_getprop(fdt, node,
+ 			"cpu-release-addr", NULL);
+-		info->releaseAddr = fdt64_to_cpu(*releaseAddr);
++		info->releaseAddr = releaseAddr != NULL
++			? fdt64_to_cpu(*releaseAddr) : 0;
++		if (info->releaseAddr == 0 && sCpuCount > 1) {
++			// RenkuMobileOS: Apple device trees leave the spin table
++			// address for whatever starts the secondary cores to fill in
++			// (m1n1 does). Without one the core cannot be started; counting
++			// it would make the kernel wait for it forever.
++			sCpuCount--;
++		}
+ 	} else if (strcmp(enableMethod, "psci") == 0) {
+ 		sCpuEnableMethod = CpuEnableMethod::Psci;
+ 	}
+--- a/src/system/boot/platform/generic/video_splash.cpp
++++ b/src/system/boot/platform/generic/video_splash.cpp
+@@ -173,7 +173,24 @@
+ 	compute_splash_icons_placement(gKernelArgs.frame_buffer.width, gKernelArgs.frame_buffer.height,
+ 		width, height, x, y);
+ 
+-	video_blit_image(frameBuffer, lowerHalfIconImage, width, height,
+-		kSplashIconsWidth, x, y);
++	int scale = splash_icons_scale(gKernelArgs.frame_buffer.width,
++		gKernelArgs.frame_buffer.height);
++	if (scale == 1 || gKernelArgs.frame_buffer.depth == 4) {
++		video_blit_image(frameBuffer, lowerHalfIconImage, width, height,
++			kSplashIconsWidth, x, y);
++		return B_OK;
++	}
++
++	BlitParameters params;
++	params.from = lowerHalfIconImage;
++	params.fromWidth = kSplashIconsWidth;
++	params.fromLeft = params.fromTop = 0;
++	params.fromRight = width / scale;
++	params.fromBottom = height / scale;
++	params.to = (uint8*)frameBuffer;
++	params.toBytesPerRow = gKernelArgs.frame_buffer.bytes_per_row;
++	params.toLeft = x;
++	params.toTop = y;
++	blit_scaled(params, gKernelArgs.frame_buffer.depth, scale);
+ 	return B_OK;
+ }
+--- a/src/system/kernel/arch/arm64/Jamfile
++++ b/src/system/kernel/arch/arm64/Jamfile
+@@ -27,6 +27,7 @@
+ 	arch_int_gicv2.cpp
+ 	arch_int_gicv3.cpp
+ 	arch_int_apple_aic.cpp
++	arch_rtc_apple_pmu.cpp
+ 	soc.cpp
+ 	acpi_irq_routing_table.cpp
+ 
+--- a/src/system/kernel/arch/arm64/arch_real_time_clock.cpp
++++ b/src/system/kernel/arch/arm64/arch_real_time_clock.cpp
+@@ -12,6 +12,10 @@
+ #include <smp.h>
+ #include <vm/vm.h>
+ 
++#include <string.h>
++
++#include "arch_rtc_apple_pmu.h"
++
+ 
+ // ARM PrimeCell PL031 real-time clock. QEMU's virt machine has one, and
+ // without it the kernel has no time source at all and boots into 1970,
+@@ -22,6 +26,8 @@
+ #define PL031_RTCCR		0x00c	// control: bit 0 enables the counter
+ 
+ static volatile uint8* sPL031 = NULL;
++// RenkuMobileOS: the Apple PMU clock (iPhone), when the AIC is in use
++static bool sApplePmu = false;
+ 
+ 
+ static inline uint32
+@@ -42,8 +48,12 @@
+ arch_rtc_init(kernel_args *args, struct real_time_data *data)
+ {
+ 	addr_range& regs = args->arch_args.pl031_rtc;
+-	if (regs.size == 0)
++	if (regs.size == 0) {
++		if (strcmp(args->arch_args.interrupt_controller.kind,
++				INTC_KIND_APPLE_AIC) == 0)
++			sApplePmu = apple_pmu_rtc_init();
+ 		return B_OK;
++	}
+ 
+ 	// vm_init() has run, so areas can be created; this runs on the boot
+ 	// CPU only, before other threads exist.
+@@ -69,6 +79,8 @@
+ uint64
+ arch_rtc_get_hw_time(void)
+ {
++	if (sApplePmu)
++		return apple_pmu_rtc_get();
+ 	if (sPL031 == NULL)
+ 		return 0;
+ 	return pl031_read(PL031_RTCDR);
+@@ -78,6 +90,10 @@
+ void
+ arch_rtc_set_hw_time(uint64 seconds)
+ {
++	if (sApplePmu) {
++		apple_pmu_rtc_set(seconds);
++		return;
++	}
+ 	if (sPL031 == NULL)
+ 		return;
+ 	pl031_write(PL031_RTCLR, (uint32)seconds);
+--- a/src/system/kernel/boot_splash.cpp
++++ b/src/system/kernel/boot_splash.cpp
+@@ -75,6 +75,11 @@
+ 	compute_splash_icons_placement(sInfo->width, sInfo->height,
+ 		width, height, x, y);
+ 
++	// in icon image pixels; the screen may show them scaled
++	int scale = splash_icons_scale(sInfo->width, sInfo->height);
++	width /= scale;
++	height /= scale;
++
+ 	int stageLeftEdge = width * stage / BOOT_SPLASH_STAGE_MAX;
+ 	int stageRightEdge = width * (stage + 1) / BOOT_SPLASH_STAGE_MAX;
+ 
+@@ -87,8 +92,24 @@
+ 	params.fromBottom = height;
+ 	params.to = (uint8*)sInfo->frame_buffer;
+ 	params.toBytesPerRow = sInfo->bytes_per_row;
+-	params.toLeft = stageLeftEdge + x;
++	params.toLeft = stageLeftEdge * scale + x;
+ 	params.toTop = y;
+ 
+-	blit(params, sInfo->depth);
++	blit_scaled(params, sInfo->depth, scale);
++
++	// RenkuMobileOS: a white bar under the icons grows by one seventh per
++	// stage. White stays white whatever the frame buffer format, so how far
++	// the boot got can be read even when the colors are off.
++	int bytes = (sInfo->depth + 7) / 8;
++	if (bytes < 1 || bytes > 4)
++		return;
++	int barTop = y + height * scale + 24 * scale;
++	int barHeight = 6 * scale;
++	int barRight = x + stageRightEdge * scale;
++	if (barTop + barHeight > (int)sInfo->height)
++		return;
++	for (int row = barTop; row < barTop + barHeight; row++) {
++		uint8* line = (uint8*)sInfo->frame_buffer + row * sInfo->bytes_per_row;
++		memset(line + x * bytes, 0xff, (barRight - x) * bytes);
++	}
+ }

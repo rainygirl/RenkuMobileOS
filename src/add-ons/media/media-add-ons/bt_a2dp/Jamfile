@@ -1,0 +1,19 @@
+SubDir HAIKU_TOP src add-ons media media-add-ons bt_a2dp ;
+
+# RenkuMobileOS: system sound to Bluetooth headphones and speakers (A2DP)
+
+UsePublicHeaders bluetooth ;
+UsePrivateHeaders bluetooth ;
+
+Addon bt_a2dp.media_addon :
+	A2dpLink.cpp
+	BtA2dpAddOn.cpp
+	BtA2dpNode.cpp
+	Sbc.cpp
+	: be media network [ TargetLibsupc++ ]
+;
+
+Application btaudio :
+	btaudio.cpp
+	: be media libbluetooth.so [ TargetLibsupc++ ]
+;

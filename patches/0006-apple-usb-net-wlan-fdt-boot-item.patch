@@ -1,0 +1,98 @@
+diff --git a/build/jam/packages/Haiku b/build/jam/packages/Haiku
+index 09b3bf1ae5..59e4da4be0 100644
+--- a/build/jam/packages/Haiku
++++ b/build/jam/packages/Haiku
+@@ -216,7 +216,7 @@ AddDriversToPackage misc :
+ 	nvmm@x86_64
+ 	;
+ AddDriversToPackage net
+-	: $(SYSTEM_ADD_ONS_DRIVERS_NET) ;
++	: $(SYSTEM_ADD_ONS_DRIVERS_NET) apple_usbnet@arm64 brcmfmac_apple@arm64 ;
+ AddDriversToPackage ports :
+ 	pc_serial
+ 	usb_serial
+diff --git a/data/system/boot/SshdKeygen b/data/system/boot/SshdKeygen
+index 9d426bfbe2..a5c37c4337 100755
+--- a/data/system/boot/SshdKeygen
++++ b/data/system/boot/SshdKeygen
+@@ -22,4 +22,20 @@ if [ -s "$baked" ]; then
+ 	done < "$baked"
+ fi
+ [ -f "$keys" ] && chmod 600 "$keys"
++
++# RenkuMobileOS: the USB cable is a network link to the computer
++# (apple_usbnet); give the phone a fixed address on it
++net=/boot/system/settings/network/interfaces
++if ! grep -q usbnet "$net" 2>/dev/null; then
++	mkdir -p /boot/system/settings/network
++	cat >> "$net" <<'EOT'
++interface /dev/net/usbnet/0 {
++	address {
++		family	inet
++		address	10.42.0.1
++		mask	255.255.255.0
++	}
++}
++EOT
++fi
+ exit 0
+diff --git a/src/add-ons/kernel/drivers/network/ether/Jamfile b/src/add-ons/kernel/drivers/network/ether/Jamfile
+index 8913045d21..cf0af4cd0a 100644
+--- a/src/add-ons/kernel/drivers/network/ether/Jamfile
++++ b/src/add-ons/kernel/drivers/network/ether/Jamfile
+@@ -6,6 +6,7 @@ HaikuSubInclude genet ;
+ HaikuSubInclude virtio ;
+ HaikuSubInclude usb_davicom ;
+ HaikuSubInclude usb_ecm ;
++HaikuSubInclude apple_usbnet ;
+ HaikuSubInclude usb_rndis ;
+ HaikuSubInclude wb840 ;
+ 
+diff --git a/src/add-ons/kernel/drivers/network/wlan/Jamfile b/src/add-ons/kernel/drivers/network/wlan/Jamfile
+index 45f5cb9c42..6e22efe3e0 100644
+--- a/src/add-ons/kernel/drivers/network/wlan/Jamfile
++++ b/src/add-ons/kernel/drivers/network/wlan/Jamfile
+@@ -20,6 +20,7 @@ SubInclude HAIKU_TOP src add-ons kernel drivers network wlan zydwifi1211 ;
+ 
+ # Native drivers
+ SubInclude HAIKU_TOP src add-ons kernel drivers network wlan brcmfmac ;
++SubInclude HAIKU_TOP src add-ons kernel drivers network wlan brcmfmac_apple ;
+ 
+ # OpenBSD drivers
+ SubInclude HAIKU_TOP src add-ons kernel drivers network wlan iaxwifi200 ;
+diff --git a/src/system/kernel/arch/arm64/arch_platform.cpp b/src/system/kernel/arch/arm64/arch_platform.cpp
+index 3382c21046..028deef536 100644
+--- a/src/system/kernel/arch/arm64/arch_platform.cpp
++++ b/src/system/kernel/arch/arm64/arch_platform.cpp
+@@ -2,11 +2,13 @@
+  * Copyright 2019-2022 Haiku, Inc. All Rights Reserved.
+  * Distributed under the terms of the MIT License.
+  */
++#include <ByteOrder.h>
+ #include <KernelExport.h>
+ #include <arch/platform.h>
+ #include <boot/kernel_args.h>
+ #include <boot_item.h>
+ 
++#include <stdlib.h>
+ #include <string.h>
+ 
+ 
+@@ -50,6 +52,17 @@ arch_platform_init_post_vm(struct kernel_args *kernelArgs)
+ 		add_boot_item("RENKU_BOOT_RAMDISK", &sBootRamdisk, sizeof(sBootRamdisk));
+ 	}
+ 
++	// RenkuMobileOS: keep the device tree for drivers (the loader's copy goes
++	// away with the kernel args); Apple SoC devices are only described there
++	if (gFDT != NULL && *(uint32*)gFDT == B_HOST_TO_BENDIAN_INT32(0xd00dfeed)) {
++		uint32 size = B_BENDIAN_TO_HOST_INT32(((uint32*)gFDT)[1]);
++		void* copy = malloc(size);
++		if (copy != NULL) {
++			memcpy(copy, gFDT, size);
++			add_boot_item("RENKU_FDT", copy, size);
++		}
++	}
++
+ 	return B_OK;
+ }
+ 

@@ -1,0 +1,21 @@
+# RenkuMobileOS: packagefs hides these from the haiku package. They are PC
+# drivers (USB host, ACPI, I2C HID) for hardware the iPhone X does not have;
+# left in, every device scan tries to load them again and fills the log.
+Package haiku {
+	BlockedEntries {
+		add-ons/kernel/bus_managers/acpi
+		add-ons/kernel/bus_managers/usb
+		add-ons/kernel/busses/usb
+		add-ons/kernel/boot/acpi
+		add-ons/kernel/boot/usb
+		add-ons/kernel/boot/usb_disk
+		add-ons/kernel/drivers/disk/usb_disk
+		add-ons/kernel/drivers/network/usb_ecm
+		add-ons/kernel/drivers/input/i2c_hid
+		add-ons/kernel/drivers/input/i2c_elan
+		add-ons/kernel/drivers/bin/usb_hid
+		add-ons/kernel/drivers/bin/wacom
+		add-ons/kernel/drivers/dev/input/usb_hid
+		add-ons/kernel/drivers/dev/input/wacom
+	}
+}

@@ -1,0 +1,229 @@
+diff --git a/headers/posix/arch/arm64/limits.h b/headers/posix/arch/arm64/limits.h
+index d02bd8c690..f1de467f55 100644
+--- a/headers/posix/arch/arm64/limits.h
++++ b/headers/posix/arch/arm64/limits.h
+@@ -5,7 +5,8 @@
+ #ifndef _ARM64_LIMITS_H
+ #define _ARM64_LIMITS_H
+ 
+-#define PAGESIZE 4096
++/* RenkuMobileOS: the Apple A11 (iPhone X) MMU only has the 16 KiB granule */
++#define PAGESIZE 16384
+ 
+ #endif
+ 
+diff --git a/headers/private/kernel/arch/arm64/arch_kernel.h b/headers/private/kernel/arch/arm64/arch_kernel.h
+index 6c90636a35..adbb0243de 100644
+--- a/headers/private/kernel/arch/arm64/arch_kernel.h
++++ b/headers/private/kernel/arch/arm64/arch_kernel.h
+@@ -14,7 +14,8 @@
+ #define KERNEL_SIZE		0x8000000000
+ #define KERNEL_TOP		(KERNEL_BASE + (KERNEL_SIZE - 1))
+ 
+-#define USER_BASE		0x1000
++#define USER_BASE		0x4000
++	// one 16 KiB page, so that the user address space starts page aligned
+ #define USER_BASE_ANY	USER_BASE
+ #define USER_SIZE		(0x0001000000000000UL - USER_BASE)
+ #define USER_TOP		(0x0001000000000000UL - 1)
+diff --git a/headers/private/kernel/arch/arm64/arch_vm.h b/headers/private/kernel/arch/arm64/arch_vm.h
+index d143716f1f..298c0a96aa 100644
+--- a/headers/private/kernel/arch/arm64/arch_vm.h
++++ b/headers/private/kernel/arch/arm64/arch_vm.h
+@@ -6,7 +6,9 @@
+ #define _KERNEL_ARCH_ARM64_ARCH_VM_H_
+ 
+ 
+-#define PAGE_SHIFT		12
++#include <arch/arm64/arch_page_size.h>
++
++#define PAGE_SHIFT		ARM64_PAGE_SHIFT
+ 
+ 
+ bool flush_va_if_accessed(uint64_t pte, addr_t va, int asid);
+diff --git a/src/system/boot/platform/efi/arch/arm64/arch_mmu.cpp b/src/system/boot/platform/efi/arch/arm64/arch_mmu.cpp
+index 3cef7a15c0..d4ca0000f5 100644
+--- a/src/system/boot/platform/efi/arch/arm64/arch_mmu.cpp
++++ b/src/system/boot/platform/efi/arch/arm64/arch_mmu.cpp
+@@ -31,6 +31,19 @@ static constexpr bool kTracePageDirectory = false;
+ #define PHYSICAL_MEMORY_LOW		0x00000000
+ #define PHYSICAL_MEMORY_HIGH	0x8000000000ull
+ 
++#if B_PAGE_SIZE == 16384
++// RenkuMobileOS (Apple A11): 16 KiB granule, 48 bit VA. Level 0 has two
++// entries, levels 1-3 have 2048; blocks only at level 2 (32 MiB), since
++// level 1 blocks need FEAT_LPA2.
++ARMv8TranslationRegime::TranslationDescriptor translation16Kb48bits = {
++	{47, 0x1,   false, true,  false },
++	{36, 0x7ff, false, true,  false },
++	{25, 0x7ff, true,  true,  false },
++	{14, 0x7ff, false, false, true }
++};
++
++ARMv8TranslationRegime CurrentRegime(translation16Kb48bits);
++#else
+ ARMv8TranslationRegime::TranslationDescriptor translation4Kb48bits = {
+ 	{L0_SHIFT, L0_ADDR_MASK, false, true, false },
+ 	{L1_SHIFT, Ln_ADDR_MASK, true, true,  false },
+@@ -40,6 +53,7 @@ ARMv8TranslationRegime::TranslationDescriptor translation4Kb48bits = {
+ 
+ 
+ ARMv8TranslationRegime CurrentRegime(translation4Kb48bits);
++#endif
+ 
+ static uint64_t* sTTBR0 = NULL;
+ static uint64_t* sTTBR1 = NULL;
+@@ -222,7 +236,17 @@ map_range(addr_t virt_addr, phys_addr_t phys_addr, size_t size, uint64_t flags)
+ 		0, flags, reinterpret_cast<uint64*>(address));
+ 
+ 	if (arch_mmu_is_kernel_address(virt_addr)) {
+-		ASSERT_ALWAYS(insert_virtual_allocated_range(virt_addr, size) >= B_OK);
++		if (insert_virtual_allocated_range(virt_addr, size) < B_OK) {
++			dprintf("virtual ranges (%" B_PRIu32 "):\n",
++				gKernelArgs.num_virtual_allocated_ranges);
++			for (uint32 i = 0; i < gKernelArgs.num_virtual_allocated_ranges; i++) {
++				dprintf("  %#" B_PRIx64 " + %#" B_PRIx64 "\n",
++					gKernelArgs.virtual_allocated_range[i].start,
++					gKernelArgs.virtual_allocated_range[i].size);
++			}
++			panic("cannot record virtual range %#" B_PRIx64 " + %#" B_PRIx64,
++				(uint64)virt_addr, (uint64)size);
++		}
+ 	}
+ }
+ 
+@@ -363,6 +387,21 @@ arch_mmu_generate_post_efi_page_tables(size_t memory_map_size,
+ 			| currentMair.MaskOf(MAIR_NORMAL_WB));
+ 	}
+ 
++	if (gKernelArgs.frame_buffer.enabled) {
++		// RenkuMobileOS: the frame buffer is no RAM in the memory map (QEMU
++		// ramfb, the iPhone X display carve-out), but the kernel's early
++		// console draws to it through the physical map. With 4 KiB pages the
++		// 1 GiB/2 MiB blocks around RAM happened to cover it; 16 KiB pages map
++		// RAM more tightly, so map it explicitly, uncached.
++		uint64 start = ROUNDDOWN(
++			(uint64)gKernelArgs.frame_buffer.physical_buffer.start, B_PAGE_SIZE);
++		uint64 end = ROUNDUP(gKernelArgs.frame_buffer.physical_buffer.start
++			+ gKernelArgs.frame_buffer.physical_buffer.size, B_PAGE_SIZE);
++		map_range(KERNEL_PMAP_BASE + start, start, end - start,
++			ARMv8TranslationTableDescriptor::DefaultCodeAttribute
++			| currentMair.MaskOf(MAIR_NORMAL_NC));
++	}
++
+ 	if (gKernelArgs.arch_args.uart.kind[0] != 0) {
+ 		// Map uart because we want to use it during early boot.
+ 		uint64 regs_start = gKernelArgs.arch_args.uart.regs.start;
+diff --git a/src/system/kernel/arch/arm64/VMSAv8TranslationMap.cpp b/src/system/kernel/arch/arm64/VMSAv8TranslationMap.cpp
+index b7d74724c3..7faa96a9cc 100644
+--- a/src/system/kernel/arch/arm64/VMSAv8TranslationMap.cpp
++++ b/src/system/kernel/arch/arm64/VMSAv8TranslationMap.cpp
+@@ -30,7 +30,9 @@ static constexpr size_t kAsidBits = 8;
+ static constexpr size_t kNumAsids = (1 << kAsidBits);
+ static spinlock sAsidLock = B_SPINLOCK_INITIALIZER;
+ // A bitmap to track which ASIDs are in use.
+-static uint64 sAsidBitMap[kNumAsids / 64] = {};
++// ASID 0 is reserved: TTBR0 carries it with the empty table, which must not
++// share TLB or walk cache entries with any team
++static uint64 sAsidBitMap[kNumAsids / 64] = { 1 };
+ // A mapping from ASID to translation map.
+ static VMSAv8TranslationMap* sAsidMapping[kNumAsids] = {};
+ 
+@@ -199,7 +201,7 @@ VMSAv8TranslationMap::SwitchUserMap(VMSAv8TranslationMap *from, VMSAv8Translatio
+ 		return;
+ 	}
+ 
+-	for (size_t i = 0; i < kNumAsids; ++i) {
++	for (size_t i = 1; i < kNumAsids; ++i) {
+ 		if (sAsidMapping[i]->fRefcount == 0) {
+ 			sAsidMapping[i]->fASID = -1;
+ 			to->fASID = i;
+@@ -269,10 +271,11 @@ VMSAv8TranslationMap::MappedSize() const
+ size_t
+ VMSAv8TranslationMap::MaxPagesNeededToMap(addr_t start, addr_t end) const
+ {
+-	constexpr uint64_t level3Range = B_PAGE_SIZE * 512;
+-	constexpr uint64_t level2Range = level3Range * 512;
+-	constexpr uint64_t level1Range = level2Range * 512;
+-	constexpr uint64_t level0Range = level1Range * 512;
++	constexpr uint64_t entries = B_PAGE_SIZE / sizeof(uint64_t);
++	constexpr uint64_t level3Range = B_PAGE_SIZE * entries;
++	constexpr uint64_t level2Range = level3Range * entries;
++	constexpr uint64_t level1Range = level2Range * entries;
++	constexpr uint64_t level0Range = level1Range * entries;
+ 
+ 	if (start == 0) {
+ 		start = level0Range - B_PAGE_SIZE;
+diff --git a/src/system/kernel/arch/arm64/arch_vm_translation_map.cpp b/src/system/kernel/arch/arm64/arch_vm_translation_map.cpp
+index e73c41a372..31fdf888c4 100644
+--- a/src/system/kernel/arch/arm64/arch_vm_translation_map.cpp
++++ b/src/system/kernel/arch/arm64/arch_vm_translation_map.cpp
+@@ -5,6 +5,8 @@
+ 
+ 
+ #include <arch/vm_translation_map.h>
++
++#include <string.h>
+ #include <boot/kernel_args.h>
+ #include <vm/VMAddressSpace.h>
+ #include <vm/vm.h>
+@@ -39,7 +41,9 @@ arch_vm_translation_map_create_map(bool kernel, VMTranslationMap** _map)
+ 		arch_vm_install_empty_table_ttbr0();
+ 	}
+ 
+-	*_map = new (std::nothrow) VMSAv8TranslationMap(kernel, pt, 12, 48, 1);
++	*_map = new (std::nothrow) VMSAv8TranslationMap(kernel, pt, PAGE_SHIFT, 48,
++		PAGE_SHIFT == 14 ? 2 : 1);
++		// the 16 KiB granule has no level 1 blocks (those need FEAT_LPA2)
+ 
+ 	if (*_map == NULL)
+ 		return B_NO_MEMORY;
+@@ -77,6 +81,10 @@ arch_vm_translation_map_init(kernel_args* args, VMPhysicalPageMapper** _physical
+ 
+ 	// Create an empty page table for use when we don't want a userspace page table.
+ 	sEmptyTable = vm_allocate_early_physical_page(args) << PAGE_SHIFT;
++	// early pages are not cleared; a stale "table" entry here could be
++	// cached by the walker and leak into a user address space
++	memset((void*)(KERNEL_PMAP_BASE + sEmptyTable), 0, B_PAGE_SIZE);
++	asm volatile("dsb ish" ::: "memory");
+ 
+ 	return B_OK;
+ }
+@@ -114,7 +122,7 @@ arch_vm_translation_map_init_post_area(kernel_args* args)
+ 
+ // TODO: reuse some bits from VMSAv8TranslationMap
+ 
+-static uint64_t page_bits = 12;
++static uint64_t page_bits = PAGE_SHIFT;
+ static uint64_t tsz = 16;
+ 
+ 
+diff --git a/src/system/kernel/elf.cpp b/src/system/kernel/elf.cpp
+index 0680407b5d..e1d76e9aba 100644
+--- a/src/system/kernel/elf.cpp
++++ b/src/system/kernel/elf.cpp
+@@ -2217,7 +2217,9 @@ load_kernel_add_on(const char *path)
+ 
+ 	// Check whether the segments have an unreasonable amount of unused space
+ 	// inbetween.
+-	if ((ssize_t)reservedSize > length + 8 * 1024) {
++	// (RenkuMobileOS links kernel add-ons with 64 KiB segment alignment,
++	// see ArchitectureRules, so one such gap is fine)
++	if ((ssize_t)reservedSize > length + 64 * 1024 + 8 * 1024) {
+ 		status = B_BAD_DATA;
+ 		goto error1;
+ 	}
+diff --git a/src/system/libroot/posix/malloc/openbsd/wrapper.c b/src/system/libroot/posix/malloc/openbsd/wrapper.c
+index cae764594c..cb87acb303 100644
+--- a/src/system/libroot/posix/malloc/openbsd/wrapper.c
++++ b/src/system/libroot/posix/malloc/openbsd/wrapper.c
+@@ -19,6 +19,9 @@
+ /* generic stuff */
+ #if B_PAGE_SIZE == 4096
+ #define _MAX_PAGE_SHIFT 12
++#elif B_PAGE_SIZE == 16384
++#define _MAX_PAGE_SHIFT 14
++	/* RenkuMobileOS: Apple A11 16 KiB pages */
+ #endif
+ 
+ extern char* __progname;

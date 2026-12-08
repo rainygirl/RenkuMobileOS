@@ -1,0 +1,68 @@
+RenkuMobileOS: L2CAP no longer panics when a link drops while data is
+queued: Disconnected() cleared fConnection without the endpoint lock and
+the send timer then dereferenced NULL (L2capEndpoint::_SendQueued).
+
+diff --git a/src/add-ons/kernel/network/protocols/bluetooth/l2cap/L2capEndpoint.cpp b/src/add-ons/kernel/network/protocols/bluetooth/l2cap/L2capEndpoint.cpp
+index d738a077f5..dc38edf78f 100644
+--- a/src/add-ons/kernel/network/protocols/bluetooth/l2cap/L2capEndpoint.cpp
++++ b/src/add-ons/kernel/network/protocols/bluetooth/l2cap/L2capEndpoint.cpp
+@@ -460,7 +460,7 @@ L2capEndpoint::_SendQueued()
+ 	CALLED();
+ 	ASSERT_LOCKED_MUTEX(&fLock);
+ 
+-	if (fState != OPEN)
++	if (fState != OPEN || fConnection == NULL)
+ 		return;
+ 
+ 	net_buffer* buffer;
+diff --git a/src/add-ons/kernel/network/protocols/bluetooth/l2cap/L2capEndpointManager.cpp b/src/add-ons/kernel/network/protocols/bluetooth/l2cap/L2capEndpointManager.cpp
+index b52fc74092..d13a52bc27 100644
+--- a/src/add-ons/kernel/network/protocols/bluetooth/l2cap/L2capEndpointManager.cpp
++++ b/src/add-ons/kernel/network/protocols/bluetooth/l2cap/L2capEndpointManager.cpp
+@@ -127,17 +127,35 @@ L2capEndpointManager::GetForChannel(uint16 cid)
+ void
+ L2capEndpointManager::Disconnected(HciConnection* connection)
+ {
+-	ReadLocker _(fChannelEndpointsLock);
+-	auto iter = fChannelEndpoints.GetIterator();
+-	while (iter.HasNext()) {
+-		L2capEndpoint* endpoint = iter.Next();
+-		if (endpoint->fConnection != connection)
+-			continue;
+-
+-		endpoint->fConnection = NULL;
+-		endpoint->fState = L2capEndpoint::CLOSED;
++	// RenkuMobileOS: change the endpoints under their own lock: the send
++	// timer reads fConnection with it held, and the connection is deleted
++	// right after this. The endpoints are collected first, because an
++	// endpoint takes this list lock while holding its own (_MarkClosed).
++	L2capEndpoint* endpoints[32];
++	int32 count = 0;
++	{
++		ReadLocker _(fChannelEndpointsLock);
++		auto iter = fChannelEndpoints.GetIterator();
++		while (iter.HasNext() && count < 32) {
++			L2capEndpoint* endpoint = iter.Next();
++			if (endpoint->fConnection != connection)
++				continue;
++			gSocketModule->acquire_socket(endpoint->socket);
++			endpoints[count++] = endpoint;
++		}
++	}
+ 
+-		endpoint->socket->error = ENOTCONN;
+-		gSocketModule->notify(endpoint->socket, B_SELECT_ERROR, ENOTCONN);
++	for (int32 i = 0; i < count; i++) {
++		L2capEndpoint* endpoint = endpoints[i];
++		mutex_lock(&endpoint->fLock);
++		if (endpoint->fConnection == connection) {
++			endpoint->fConnection = NULL;
++			endpoint->fState = L2capEndpoint::CLOSED;
++
++			endpoint->socket->error = ENOTCONN;
++			gSocketModule->notify(endpoint->socket, B_SELECT_ERROR, ENOTCONN);
++		}
++		mutex_unlock(&endpoint->fLock);
++		gSocketModule->release_socket(endpoint->socket);
+ 	}
+ }

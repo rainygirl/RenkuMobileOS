@@ -1,0 +1,2783 @@
+diff --git a/build/jam/DefaultBuildProfiles b/build/jam/DefaultBuildProfiles
+index 1624aa58f8..ef9a358f4c 100644
+--- a/build/jam/DefaultBuildProfiles
++++ b/build/jam/DefaultBuildProfiles
+@@ -184,9 +184,84 @@ rule DefineDefaultBuildProfiles
+ 				HAIKU_IMAGE_SIZE ?= 450 ;
+ 			}
+ 
++			# openssl3 alone cannot verify any server: without the root
++			# certificates every https request fails "certificate verify
++			# failed", pkgman included.
+ 			AddHaikuImageSystemPackages
++				ca_root_certificates
+ 				openssl3
+ 				;
++
++			# A fresh arm64 guest had no way to fetch or unpack anything but
++			# pkgman: no wget, tar, gzip, grep or sed, and bash without /dev/tcp.
++			# grep, less and sed are HaikuPorts bootstrap packages; wget, tar and
++			# gzip are cross-built (pkgman-repo scripts/cross-arm64-cli.sh), and
++			# so is curl, which needs the SOCK_NONBLOCK fix in 0013 or its own
++			# workaround (it has both).
++			if $(TARGET_PACKAGING_ARCH) = arm64 {
++				AddHaikuImageSystemPackages
++					curl
++					grep
++					gzip
++					less
++					sed
++					tar
++					wget
++					;
++			}
++
++			# WebPositive itself, and the packages it needs that HaikuPorts does
++			# not publish for arm64: HaikuWebKit, sqlite3 (its cookie jar and
++			# web storage), dav1d and libavif1.0 (AV1/AVIF image decoding), and
++			# CJK glyphs, without which Korean/Japanese/Chinese draw as boxes.
++			# All are prebuilt for arm64 and published in RENKU Apps -- webkit
++			# is a full browser engine, not something this build compiles.
++			if $(TARGET_PACKAGING_ARCH) = arm64 {
++				AddHaikuImageSystemPackages
++					dav1d
++					haikuwebkit
++					libavif1.0
++					noto_sans_cjk_kr
++					sqlite3
++					webpositive
++					;
++			}
++
++			# OpenSSH: not on HaikuPorts for arm64 either (no port has been
++			# built for this architecture at all -- the real, non-bootstrap
++			# arm64 repository is empty). Cross-built against this tree's own
++			# openssl3/zlib using HaikuPorts' own net-misc/openssh patchset
++			# (10.4p1), minus libedit (not in the arm64 package set; it only
++			# gives sftp interactive line-editing). data/launch/sshd starts
++			# it at boot, after data/system/boot/SshdKeygen generates host
++			# keys on first run.
++			if $(TARGET_PACKAGING_ARCH) = arm64 {
++				AddHaikuImageSystemPackages
++					openssh
++					;
++			}
++
++			# R AppMarket: so pkgman install's own GUI is on the image from
++			# first boot instead of needing itself installed by hand first.
++			# Published in RENKU Apps, like curl/gzip/tar/wget above.
++			if $(TARGET_PACKAGING_ARCH) = arm64 {
++				AddHaikuImageSystemPackages
++					rappmarket
++					;
++			}
++
++			# The image translators. The minimum profile ships STXTTranslator
++			# alone, so ShowImage opened nothing and a picture chosen as the
++			# desktop background was never drawn. JPEG, PNG, WebP and AVIF
++			# need libjpeg-turbo, libpng, libwebp and libavif, which arm64
++			# HaikuPorts does not publish as -devel packages for this tree to
++			# build against; the package is prebuilt against the copies the
++			# image already has (haikuwebkit, libavif1.0), like webpositive.
++			if $(TARGET_PACKAGING_ARCH) = arm64 {
++				AddHaikuImageSystemPackages
++					renku_imagetranslators
++					;
++			}
+ 		}
+ 
+ 		case "test-*" : {
+diff --git a/build/jam/ImageRules b/build/jam/ImageRules
+index 52a724f86c..705cb29d7a 100644
+--- a/build/jam/ImageRules
++++ b/build/jam/ImageRules
+@@ -1614,7 +1614,13 @@ rule BuildCDBootImageEFI image : bootfloppy : bootefi : extrafiles
+ 	}
+ 
+ 	BOOTEFI on $(image) = $(bootefi) ;
+-	BuildCDBootImageEFI1 $(image) : $(bootfloppy) $(bootefi) $(extrafiles) ;
++	if $(bootfloppy) {
++		BuildCDBootImageEFI1 $(image) : $(bootfloppy) $(bootefi) $(extrafiles) ;
++	} else {
++		# No legacy BIOS boot floppy (it is x86 only): emit an ISO whose sole
++		# El Torito entry is the UEFI one.
++		BuildCDBootImageEFIOnly $(image) : $(bootefi) $(extrafiles) ;
++	}
+ }
+ 
+ actions BuildCDBootImageEFI1
+@@ -1624,6 +1630,13 @@ actions BuildCDBootImageEFI1
+ 		-r -J -V $(VOLID) -o $(<) $(>[1]) $(>[2]) $(>[3-])
+ }
+ 
++actions BuildCDBootImageEFIOnly
++{
++	$(RM) $(<)
++	xorriso -as mkisofs -e `basename $(>[1])` -no-emul-boot \
++		-r -J -V $(VOLID) -o $(<) $(>[1]) $(>[2-])
++}
++
+ 
+ #pragma mark - CD Boot PPC Image rules
+ 
+diff --git a/build/jam/images/AnybootImage b/build/jam/images/AnybootImage
+index 0dcf640996..4ca6e096a9 100644
+--- a/build/jam/images/AnybootImage
++++ b/build/jam/images/AnybootImage
+@@ -9,21 +9,37 @@ rule BuildAnybootImageEfi anybootImage : mbrPart : efiPart : isoPart : imageFile
+ 
+ 	Depends $(anybootImage) : $(anyboot) ;
+ 	Depends $(anybootImage) : $(isoPart) ;
+-	Depends $(anybootImage) : $(mbrPart) ;
+ 	Depends $(anybootImage) : $(efiPart) ;
+ 	Depends $(anybootImage) : $(imageFile) ;
+ 
+-	BuildAnybootImageEfi1 $(anybootImage) : $(anyboot) $(mbrPart) $(efiPart) $(isoPart) $(imageFile) ;
++	if $(mbrPart) {
++		Depends $(anybootImage) : $(mbrPart) ;
++		BuildAnybootImageEfi1 $(anybootImage) : $(anyboot) $(mbrPart) $(efiPart) $(isoPart) $(imageFile) ;
++	} else {
++		# Without the legacy BIOS boot stub. anyboot writes the MBR partition
++		# table itself, so EFI firmware still finds the ESP and the loader
++		# still finds the BFS partition.
++		BuildAnybootImageEfiNoBios $(anybootImage) : $(anyboot) $(efiPart) $(isoPart) $(imageFile) ;
++	}
+ }
+ 
+ actions BuildAnybootImageEfi1 {
+ 	$(2[1]) -b $(2[2]) -e $(2[3]) $(2[4]) $(2[5]) $(1)
+ }
+ 
+-local baseMBR = base_mbr.bin ;
+-local mbrSource = [ FDirName $(HAIKU_TOP) src bin writembr mbr.S ] ;
+-BuildMBR $(baseMBR) : $(mbrSource) ;
+-MakeLocate $(baseMBR) : $(HAIKU_OUTPUT_DIR) ;
++actions BuildAnybootImageEfiNoBios {
++	$(2[1]) -e $(2[2]) $(2[3]) $(2[4]) $(1)
++}
++
++# mbr.S is x86 assembly and BuildMBR compiles it with -m32, so it can only be
++# built for an x86 target. Other architectures boot through EFI alone.
++local baseMBR = ;
++if $(TARGET_ARCH) = x86 || $(TARGET_ARCH) = x86_64 {
++	baseMBR = base_mbr.bin ;
++	local mbrSource = [ FDirName $(HAIKU_TOP) src bin writembr mbr.S ] ;
++	BuildMBR $(baseMBR) : $(mbrSource) ;
++	MakeLocate $(baseMBR) : $(HAIKU_OUTPUT_DIR) ;
++}
+ MakeLocate $(HAIKU_ANYBOOT) : $(HAIKU_ANYBOOT_DIR) ;
+ 
+ # Currently the Anyboot image is available only for EFI+BIOS or BIOS-only
+diff --git a/build/jam/images/CDBootImage b/build/jam/images/CDBootImage
+index 67be3c651b..e4c6577e03 100644
+--- a/build/jam/images/CDBootImage
++++ b/build/jam/images/CDBootImage
+@@ -40,7 +40,14 @@ if $(TARGET_ARCH) = ppc {
+ 				MakeLocateDebug $(efiPartition) : system boot ;
+ 				BuildEfiSystemPartition $(efiPartition) : $(efiLoader) ;
+ 
+-				BuildCDBootImageEFI $(HAIKU_CD_BOOT_IMAGE) : $(HAIKU_BOOT_FLOPPY)
++				# The BIOS boot floppy only exists on x86; elsewhere it
++				# neither builds nor boots, and xorriso would be handed an
++				# empty -b argument.
++				local biosFloppy = $(HAIKU_BOOT_FLOPPY) ;
++				if $(TARGET_ARCH) != x86 && $(TARGET_ARCH) != x86_64 {
++					biosFloppy = ;
++				}
++				BuildCDBootImageEFI $(HAIKU_CD_BOOT_IMAGE) : $(biosFloppy)
+ 					: $(efiPartition) : $(extras) ;
+ 			}
+ 		}
+diff --git a/build/jam/images/HaikuCD b/build/jam/images/HaikuCD
+index a09dcc1d16..883250df43 100644
+--- a/build/jam/images/HaikuCD
++++ b/build/jam/images/HaikuCD
+@@ -64,7 +64,13 @@ rule _BuildHaikuCD haikuCD : bootFloppy
+ }
+ 
+ # build the cd
+-_BuildHaikuCD $(HAIKU_CD) : $(HAIKU_BOOT_FLOPPY) ;
++# On EFI targets the BIOS boot floppy is neither buildable nor useful; the EFI
++# system partition image is what the firmware needs to find via El Torito.
++local haikuCDBootImage = $(HAIKU_BOOT_FLOPPY) ;
++if $(HAIKU_KERNEL_PLATFORM) = efi {
++	haikuCDBootImage = esp.image ;
++}
++_BuildHaikuCD $(HAIKU_CD) : $(haikuCDBootImage) ;
+ NotFile haiku-cd ;
+ Depends haiku-cd : $(HAIKU_CD) ;
+ 
+diff --git a/build/jam/images/definitions/minimum b/build/jam/images/definitions/minimum
+index 01fc18c38e..7d742c6638 100644
+--- a/build/jam/images/definitions/minimum
++++ b/build/jam/images/definitions/minimum
+@@ -28,6 +28,7 @@ SYSTEM_BIN = [ FFilterByBuildFeatures
+ 	filepanel
+ 	finddir
+ 	findpaths
++	FirstBootPrompt
+ 	fortune
+ 	fstrim
+ 	ftpd
+@@ -199,7 +200,9 @@ rule HaikuImageGetSystemLibs
+ 			libdebug.so
+ 			libdebugger.so@primary
+ 			libdevice.so
++			libgame.so
+ 			libgnu.so
++			libmedia.so
+ 			libnetwork.so
+ 			libpackage.so
+ 			libtextencoding.so
+@@ -227,6 +230,8 @@ SYSTEM_SERVERS = [ FFilterByBuildFeatures
+ 	input_server
+ 	keystore_server
+ 	launch_daemon
++	media_addon_server
++	media_server
+ 	mount_server
+ 	net_server
+ 	notification_server
+@@ -280,7 +285,10 @@ SYSTEM_ADD_ONS_LOCALE_CATALOGS =
+ 	<catalog-addon>plaintext
+ ;
+ 
+-SYSTEM_ADD_ONS_MEDIA = ;
++SYSTEM_ADD_ONS_MEDIA =
++	hmulti_audio.media_addon
++	mixer.media_addon
++;
+ 
+ SYSTEM_ADD_ONS_MEDIA_PLUGINS =  ;
+ 
+@@ -290,7 +298,10 @@ SYSTEM_ADD_ONS_PRINT_TRANSPORT = ;
+ 
+ SYSTEM_ADD_ONS_SCREENSAVERS = ;
+ 
+-SYSTEM_ADD_ONS_DRIVERS_AUDIO = ;
++SYSTEM_ADD_ONS_DRIVERS_AUDIO =
++	hda
++	usb_audio
++;
+ 
+ SYSTEM_ADD_ONS_DRIVERS_AUDIO_OLD = ;
+ 
+@@ -435,6 +446,17 @@ AddFilesToHaikuImage system settings network : $(networkSettingsFiles) ;
+ # repository config and cache files
+ local repository ;
+ for repository in $(HAIKU_REPOSITORIES) {
++	# Neither upstream repository suits this arm64 image. HaikuPorts publishes
++	# no arm64 repository at all (its URL answers with an empty listing), so
++	# its config only makes every pkgman command fail. Haiku's does exist, but
++	# its haiku package is a newer hrev built without this image's patches:
++	# "pkgman update" would swap it in and take away the media stack, the
++	# PL031 clock, zstd support and the fixes R Chromium needs. Both are still
++	# needed at build time, which is why they stay in the list.
++	if $(HAIKU_PACKAGING_ARCHS[1]) = arm64
++		&& ( $(repository:G=) = HaikuPorts || $(repository:G=) = Haiku ) {
++		continue ;
++	}
+ 	local config = [ on $(repository) return $(HAIKU_REPOSITORY_CONFIG_FILE) ] ;
+ 	local cache = [ on $(repository) return $(HAIKU_REPOSITORY_CACHE_FILE) ] ;
+ 	if $(HAIKU_UPDATE_ALL_PACKAGES) {
+@@ -458,3 +480,13 @@ if $(HAIKU_IS_BOOTSTRAP) != 1 {
+ 	AddFilesToHaikuImage system settings package-repositories
+ 		: $(thirdPartyRepositoryConfigs) ;
+ }
++
++# On arm64 the applications come from the RENKU Apps repository; ship its
++# config so pkgman can install them without an add-repo first.
++if $(HAIKU_PACKAGING_ARCHS[1]) = arm64 {
++	local renkuApps = <repository-config>renku-apps ;
++	SEARCH on $(renkuApps)
++		= [ FDirName $(HAIKU_TOP) data settings package-repositories ] ;
++	AddFilesToHaikuImage system settings package-repositories
++		: $(renkuApps) : "RENKU Apps" ;
++}
+diff --git a/build/jam/packages/Haiku b/build/jam/packages/Haiku
+index b31d4554cf..322c68e972 100644
+--- a/build/jam/packages/Haiku
++++ b/build/jam/packages/Haiku
+@@ -281,7 +281,7 @@ AddSymlinkToPackage bin : trash : untrash ;
+ AddSymlinkToPackage bin : less : more ;
+ 
+ # scripts and data files
+-local bootScripts = PostInstallScript SetupEnvironment ;
++local bootScripts = PostInstallScript SetupEnvironment SshdKeygen ;
+ SEARCH on $(bootScripts) = [ FDirName $(HAIKU_TOP) data system boot ] ;
+ AddFilesToPackage boot : $(bootScripts) ;
+ 
+@@ -293,6 +293,10 @@ local userLaunchScripts = <data!launch>user ;
+ SEARCH on $(userLaunchScripts) = [ FDirName $(HAIKU_TOP) data launch ] ;
+ AddFilesToPackage data user_launch : $(userLaunchScripts) ;
+ 
++local sshdLaunchScript = <data!launch>sshd ;
++SEARCH on $(sshdLaunchScript) = [ FDirName $(HAIKU_TOP) data launch ] ;
++AddFilesToPackage data launch : $(sshdLaunchScript) ;
++
+ # first login scripts
+ local firstLoginFiles = default_deskbar_items.sh ;
+ firstLoginFiles = $(firstLoginFiles:G=first-login) ;
+diff --git a/build/jam/repositories/HaikuPorts/arm64 b/build/jam/repositories/HaikuPorts/arm64
+index 85ff062d54..d08dd60c18 100644
+--- a/build/jam/repositories/HaikuPorts/arm64
++++ b/build/jam/repositories/HaikuPorts/arm64
+@@ -6,15 +6,25 @@ RemotePackageRepository HaikuPorts
+ 	ca_root_certificates-2025_12_02-1
+ 	haikuporter-0_bootstrap-1
+ 	noto-20170202_bootstrap-7
++	noto_sans_cjk_kr-2.004-1
+ 	:
+ 	# repository architecture packages
+ 	# primary architecture (arm64)
++	# Not on HaikuPorts for arm64 either (see the curl/wget note below): TLS
++	# for curl, wget and HaikuWebKit alike. Also what lets openssl3's own
++	# AddHaikuImageSystemPackages entry in DefaultBuildProfiles resolve --
++	# without a hpkg here HAIKU_NO_DOWNLOADS=1 drops it from the local
++	# repository index silently, and every https request, pkgman's included,
++	# fails much later with "certificate verify failed".
++	openssl3-3.5.4-1
++	openssl3_devel-3.5.4-1
+ 	bash-5.3_bootstrap-1
+ 	binutils-2.41_2026_03_10_bootstrap-1
+ 	bison-3.8.2_bootstrap-1
+ 	coreutils-9.9_bootstrap-1
+-	curl-8.19.0_bootstrap-1
+-	curl_devel-8.19.0_bootstrap-1
++	# curl and curl_devel 8.19.0_bootstrap are replaced by the cross-built
++	# curl below (one repository cannot hold two packages named curl, and
++	# nothing in the build uses curl_devel).
+ 	expat-2.5.0_bootstrap-1
+ 	expat_devel-2.5.0_bootstrap-1
+ 	findutils-4.9.0_bootstrap-1
+@@ -41,6 +51,32 @@ RemotePackageRepository HaikuPorts
+ 	texinfo-7.2_bootstrap-1
+ 	zlib-1.2.13_bootstrap-1
+ 	zlib_devel-1.2.13_bootstrap-1
++	# Not in HaikuPorts for arm64; cross-built under HaikuPorts' names so the
++	# zstd build feature turns on. Without it packagefs cannot read a
++	# zstd-compressed package, which is what every HaikuPorts package is.
++	zstd-1.5.6-2
++	zstd_devel-1.5.6-2
++	# Also not in HaikuPorts for arm64: cross-built by pkgman-repo's
++	# scripts/cross-arm64-cli.sh and published in RENKU Apps.
++	curl-8.22.0-2
++	gzip-1.13-1
++	tar-1.35-1
++	wget-1.24.5-1
++	# WebPositive and its remaining runtime dependencies -- also not on
++	# HaikuPorts for arm64. webpositive is prebuilt (this tree is not asked
++	# to compile a browser engine); haikuwebkit_devel is deliberately not
++	# listed, since nothing here links against it.
++	dav1d-1.4.3-1
++	haikuwebkit-1.10.0-3
++	libavif1.0-1.1.1-1
++	sqlite3-3.50.4-1
++	webpositive-r1~beta6_hrev99000_dirty-1
++	openssh-10.4p1-1
++	# R AppMarket -- published in RENKU Apps, same as curl/gzip/tar/wget above.
++	rappmarket-1.0.0-4
++	# The image translators, prebuilt against haikuwebkit's libjpeg-turbo,
++	# libpng and libwebp and libavif1.0's libavif (see DefaultBuildProfiles).
++	renku_imagetranslators-1.0.0-1
+ 	:
+ 	# source packages
+ 	bash
+@@ -66,6 +102,7 @@ RemotePackageRepository HaikuPorts
+ 	sed
+ 	texinfo
+ 	zlib
++	zstd
+ 	:
+ 	# debuginfo packages
+ 	;
+diff --git a/build/scripts/build_haiku_image b/build/scripts/build_haiku_image
+index af227dbe6c..7f275c470c 100755
+--- a/build/scripts/build_haiku_image
++++ b/build/scripts/build_haiku_image
+@@ -392,8 +392,16 @@ if [ $isCD ]; then
+ 	if command -v xorriso; then
+ 		# build the iso image using xorriso
+ 		echo "Building CD image..."
+-		xorriso -as mkisofs -r -b `basename $cdBootFloppy` \
+-			-V "$cdLabel" -o "$cdImagePath" "$tPrefix"
++		bootImage=`basename $cdBootFloppy`
++		if [ "$bootImage" = "esp.image" ]; then
++			# EFI system partition: no-emulation El Torito UEFI entry
++			xorriso -as mkisofs -r -V "$cdLabel" \
++				-e "$bootImage" -no-emul-boot \
++				-o "$cdImagePath" "$tPrefix"
++		else
++			xorriso -as mkisofs -r -b "$bootImage" \
++				-V "$cdLabel" -o "$cdImagePath" "$tPrefix"
++		fi
+ 	else
+ 		echo "you need xorriso to create a CD image."
+ 		exit 1
+diff --git a/data/launch/sshd b/data/launch/sshd
+new file mode 100644
+index 0000000000..853d2a2685
+--- /dev/null
++++ b/data/launch/sshd
+@@ -0,0 +1,4 @@
++service x-vnd.Haiku-sshd {
++	launch /bin/sh -c "/bin/sh /system/boot/SshdKeygen; exec /system/sbin/sshd -D"
++	no_safemode
++}
+diff --git a/data/launch/user b/data/launch/user
+index d15a4d19e3..b0ef560292 100644
+--- a/data/launch/user
++++ b/data/launch/user
+@@ -63,7 +63,11 @@ target desktop {
+ }
+ 
+ target first_boot {
+-	job x-vnd.Haiku-FirstBootPrompt
++	env /system/boot/SetupEnvironment
++
++	job x-vnd.Haiku-FirstBootPrompt {
++		on initial_volumes_mounted
++	}
+ }
+ 
+ target installer {
+diff --git a/data/settings/package-repositories/renku-apps b/data/settings/package-repositories/renku-apps
+new file mode 100644
+index 0000000000..7d5fe511a9
+--- /dev/null
++++ b/data/settings/package-repositories/renku-apps
+@@ -0,0 +1,12 @@
++cfgversion=2
++
++# the url where the repository data can be accessed.
++baseurl=https://pkgman.rainygirl.com/arm64
++
++# an identifier for the repository that is consistent across mirrors
++identifier=tag:renku-os,2026:apps
++
++# a deprecated copy of the [identifier] key above for older os versions
++url=tag:renku-os,2026:apps
++
++priority=1
+diff --git a/data/system/boot/SetupEnvironment b/data/system/boot/SetupEnvironment
+index 01d2892d6b..4b2a65ef00 100644
+--- a/data/system/boot/SetupEnvironment
++++ b/data/system/boot/SetupEnvironment
+@@ -26,6 +26,20 @@ export BUILDHOME
+ export BEINCLUDES
+ export BE_HOST_CPU
+ 
++if [ "`uname -m`" = "arm64" ] && [ -f /boot/system/data/icu/74.1/icudt74l.dat ]; then
++	# arm64 has no HaikuPorts-built icu74 yet, so the image ships the
++	# bootstrap-profile icu74 package instead. Its libicudata.so.74 is a
++	# near-empty stub (~130 KiB) -- missing locale and break-iterator data
++	# that WebKit relies on (ubrk_open() for text layout) -- while the full
++	# ~30 MiB dataset ships right alongside it as a loose .dat file nothing
++	# loads by default. ICU_DATA tells ICU to read from that file instead.
++	# Without it, WebPositive calls RELEASE_ASSERT(U_SUCCESS(status)) in
++	# WTF::TextBreakIteratorICU and the process is killed by debug_server
++	# on any page complex enough to need a real break iterator (e.g. a
++	# flexbox layout with text -- google.com, reliably).
++	export ICU_DATA=/boot/system/data/icu/74.1
++fi
++
+ if [ "$SAFEMODE" != "yes" ]; then
+ 	export PATH=.:$HOME/config/non-packaged/bin:$HOME/config/bin:$HOME/config/apps:/boot/system/non-packaged/bin:/bin:/boot/system/apps:/boot/system/preferences
+ 	export LIBRARY_PATH="%A/lib:$HOME/config/non-packaged/lib:$HOME/config/lib:/boot/system/non-packaged/lib:/boot/system/lib"
+diff --git a/data/system/boot/SshdKeygen b/data/system/boot/SshdKeygen
+new file mode 100755
+index 0000000000..0620f1e31e
+--- /dev/null
++++ b/data/system/boot/SshdKeygen
+@@ -0,0 +1,13 @@
++#!/bin/sh
++# Materializes openssh's writable settings and generates host keys on first
++# boot. The openssh package ships only data/openssh/*.default -- packagefs
++# mounts the package itself read-only, so settings/ssh has to be populated
++# here rather than shipped directly in the package (see arm64-patch 0016).
++dir=/boot/system/settings/ssh
++mkdir -p "$dir"
++mkdir -p /boot/system/var/run
++[ -f "$dir/sshd_config" ] || cp /boot/system/data/openssh/sshd_config.default "$dir/sshd_config"
++[ -f "$dir/ssh_config" ] || cp /boot/system/data/openssh/ssh_config.default "$dir/ssh_config"
++[ -f "$dir/ssh_host_rsa_key" ] || /boot/system/bin/ssh-keygen -A >/dev/null 2>&1
++mkdir -p /boot/home/config/settings/ssh
++exit 0
+diff --git a/headers/private/graphics/virtio/virtio_info.h b/headers/private/graphics/virtio/virtio_info.h
+index 43a53b235b..28e830aae2 100644
+--- a/headers/private/graphics/virtio/virtio_info.h
++++ b/headers/private/graphics/virtio/virtio_info.h
+@@ -37,6 +37,17 @@ enum {
+ 	VIRTIO_GPU_GET_PRIVATE_DATA = B_DEVICE_OP_CODES_END + 1,
+ 	VIRTIO_GPU_GET_DEVICE_NAME,
+ 	VIRTIO_GPU_SET_DISPLAY_MODE,
++	VIRTIO_GPU_GET_PREFERRED_SIZE,
++		// virtio_gpu_preferred_size: the size the host proposes now, e.g.
++		// the size of the host window showing the display
++};
++
++
++struct virtio_gpu_preferred_size {
++	uint32			width;
++	uint32			height;
++	uint32			max_width;		// what the frame buffer can hold
++	uint32			max_height;
+ };
+ 
+ 
+diff --git a/headers/private/kernel/arch/arm64/arch_kernel_args.h b/headers/private/kernel/arch/arm64/arch_kernel_args.h
+index 2cd3a93200..122cf232d7 100644
+--- a/headers/private/kernel/arch/arm64/arch_kernel_args.h
++++ b/headers/private/kernel/arch/arm64/arch_kernel_args.h
+@@ -39,6 +39,10 @@ typedef struct {
+ 	// PSCI conduit for SYSTEM_OFF/SYSTEM_RESET: 0 none, 1 smc, 2 hvc
+ 	uint32		psci_conduit;
+ 
++	// ARM PrimeCell PL031 real-time clock registers (QEMU virt has one);
++	// size is 0 when the device tree names none.
++	addr_range	pl031_rtc;
++
+ 	// Physical memory the firmware reports as write-back cacheable (EFI
+ 	// memory map entries with EFI_MEMORY_WB, other than MMIO). Unlike
+ 	// physical_memory_range, this includes the ACPI tables and other
+diff --git a/headers/private/runtime_loader/runtime_loader.h b/headers/private/runtime_loader/runtime_loader.h
+index 39785ed18c..d6eb35638e 100644
+--- a/headers/private/runtime_loader/runtime_loader.h
++++ b/headers/private/runtime_loader/runtime_loader.h
+@@ -98,6 +98,9 @@ typedef struct image_t {
+ 	struct image_t		*prev;
+ 	int32				ref_count;
+ 	uint32				flags;
++	// Architecture-specific relocation data owned by the image. The
++	// runtime loader releases this allocation when the image is destroyed.
++	void*				arch_relocation_data;
+ 
+ 	uint32				api_version;
+ 	uint32				abi;
+diff --git a/src/add-ons/kernel/drivers/disk/usb/usb_disk/usb_disk.cpp b/src/add-ons/kernel/drivers/disk/usb/usb_disk/usb_disk.cpp
+index 66c3b68977..54d2c049a2 100644
+--- a/src/add-ons/kernel/drivers/disk/usb/usb_disk/usb_disk.cpp
++++ b/src/add-ons/kernel/drivers/disk/usb/usb_disk/usb_disk.cpp
+@@ -378,6 +378,7 @@ usb_disk_operation_interrupt(device_lun *lun, uint8* operation,
+ 		result = usb_disk_transfer_data(device, directionIn, data);
+ 		if (result != B_OK) {
+ 			TRACE("Error %s in data phase\n", strerror(result));
++			usb_disk_reset_recovery(device, _action);
+ 			return result;
+ 		}
+ 
+@@ -446,8 +447,12 @@ usb_disk_operation_bulk(device_lun *lun, uint8 *operation, size_t operationLengt
+ 
+ 	status_t result = usb_disk_transfer_data(device, false, &command,
+ 		sizeof(usb_massbulk_command_block_wrapper));
+-	if (result != B_OK)
++	if (result != B_OK) {
++		// The device may have taken the command block anyway; without a
++		// reset it then answers the next one with a stall.
++		usb_disk_reset_recovery(device, _action);
+ 		return result;
++	}
+ 
+ 	if (device->status != B_OK ||
+ 		device->actual_length != sizeof(usb_massbulk_command_block_wrapper)) {
+@@ -462,8 +467,15 @@ usb_disk_operation_bulk(device_lun *lun, uint8 *operation, size_t operationLengt
+ 	if (data.vec_count != 0) {
+ 		// we have data to transfer in a data stage
+ 		result = usb_disk_transfer_data(device, directionIn, data);
+-		if (result != B_OK)
++		if (result != B_OK) {
++			// Timed out and cancelled in the middle of the data phase: the
++			// device is still in this command, waiting for or holding data.
++			// Recover, or every later command fails behind it.
++			TRACE_ALWAYS("data phase failed: %s, resetting\n",
++				strerror(result));
++			usb_disk_reset_recovery(device, _action);
+ 			return result;
++		}
+ 
+ 		transferedData = device->actual_length;
+ 		if (device->status != B_OK || transferedData != *dataLength) {
+@@ -1271,6 +1283,35 @@ usb_disk_device_removed(void *cookie)
+ }
+ 
+ 
++// A block read or write that failed with the device reset (err_act_retry)
++// is tried again: the failure is usually transient -- under a virtual
++// machine, a host that stopped the emulated device for longer than the data
++// timeout -- and a single I/O error is fatal when it hits a journal.
++static status_t
++usb_disk_bulk_rw_with_retries(device_lun *lun, uint8 *commandBlock,
++	size_t commandLength, struct transfer_data data, size_t *length,
++	bool directionIn)
++{
++	const size_t requested = *length;
++	status_t result = B_ERROR;
++	for (int tries = 0; tries < 4; tries++) {
++		err_act action = err_act_ok;
++		*length = requested;
++		result = usb_disk_operation(lun, commandBlock, commandLength, data,
++			length, directionIn, &action);
++		if (result == B_OK || lun->device->removed
++			|| (action != err_act_retry && action != err_act_many_retries)) {
++			break;
++		}
++		dprintf("usb_disk: %s of %" B_PRIuSIZE " bytes failed (%s), retrying"
++			" after a reset (%d)\n", directionIn ? "read" : "write", requested,
++			strerror(result), tries + 1);
++		snooze(100000 * (tries + 1));
++	}
++	return result;
++}
++
++
+ static status_t
+ usb_disk_block_read(device_lun *lun, uint64 blockPosition, size_t blockCount,
+ 	struct transfer_data data, size_t *length)
+@@ -1312,9 +1353,8 @@ usb_disk_block_read(device_lun *lun, uint64 blockPosition, size_t blockCount,
+ 		commandBlock[5] = blockPosition;
+ 		commandBlock[7] = blockCount >> 8;
+ 		commandBlock[8] = blockCount;
+-		status_t result = usb_disk_operation(lun, commandBlock, 10,
++		return usb_disk_bulk_rw_with_retries(lun, commandBlock, 10,
+ 			data, length, true);
+-		return result;
+ 	} else {
+ 		commandBlock[0] = SCSI_READ_16;
+ 		commandBlock[1] = 0;
+@@ -1330,9 +1370,8 @@ usb_disk_block_read(device_lun *lun, uint64 blockPosition, size_t blockCount,
+ 		commandBlock[11] = blockCount >> 16;
+ 		commandBlock[12] = blockCount >> 8;
+ 		commandBlock[13] = blockCount;
+-		status_t result = usb_disk_operation(lun, commandBlock, 16,
++		return usb_disk_bulk_rw_with_retries(lun, commandBlock, 16,
+ 			data, length, true);
+-		return result;
+ 	}
+ }
+ 
+@@ -1384,7 +1423,7 @@ usb_disk_block_write(device_lun *lun, uint64 blockPosition, size_t blockCount,
+ 		commandBlock[5] = blockPosition;
+ 		commandBlock[7] = blockCount >> 8;
+ 		commandBlock[8] = blockCount;
+-		status_t result = usb_disk_operation(lun, commandBlock, 10,
++		status_t result = usb_disk_bulk_rw_with_retries(lun, commandBlock, 10,
+ 			data, length, false);
+ 		if (result == B_OK)
+ 			lun->should_sync = true;
+@@ -1404,7 +1443,7 @@ usb_disk_block_write(device_lun *lun, uint64 blockPosition, size_t blockCount,
+ 		commandBlock[11] = blockCount >> 16;
+ 		commandBlock[12] = blockCount >> 8;
+ 		commandBlock[13] = blockCount;
+-		status_t result = usb_disk_operation(lun, commandBlock, 16,
++		status_t result = usb_disk_bulk_rw_with_retries(lun, commandBlock, 16,
+ 			data, length, false);
+ 		if (result == B_OK)
+ 			lun->should_sync = true;
+diff --git a/src/add-ons/kernel/drivers/graphics/virtio/virtio_gpu.cpp b/src/add-ons/kernel/drivers/graphics/virtio/virtio_gpu.cpp
+index 51345933eb..4ef6485a94 100644
+--- a/src/add-ons/kernel/drivers/graphics/virtio/virtio_gpu.cpp
++++ b/src/add-ons/kernel/drivers/graphics/virtio/virtio_gpu.cpp
+@@ -53,6 +53,10 @@ typedef struct {
+ 
+ 	area_id					sharedArea;
+ 	virtio_gpu_shared_info* sharedInfo;
++
++	int32					openCount;
++		// app_server's accelerant opens the device first and owns it; later
++		// opens (rretina's resize helper) only share it
+ } virtio_gpu_driver_info;
+ 
+ 
+@@ -141,10 +145,13 @@ virtio_gpu_send_cmd(virtio_gpu_driver_info* info, void *cmd, size_t cmdSize, voi
+ 	if (status != B_OK)
+ 		return status;
+ 
+-	acquire_sem(info->commandDone);
+-
++	// Wait for the device to complete the request. The interrupt only
++	// wakes us early: commandDone starts at 1 and an interrupt can be
++	// missed (the queue masks it while its callback runs), so its count
++	// drifts from the completions and a plain acquire_sem() could wait
++	// forever for one that already happened - the display then stays black.
+ 	while (!info->virtio->queue_dequeue(info->controlQueue, NULL, NULL))
+-		spin(10);
++		acquire_sem_etc(info->commandDone, 1, B_RELATIVE_TIMEOUT, 1000);
+ 
+ 	memcpy(response, (void*)(info->commandBuffer + cmdSize), responseSize);
+ 
+@@ -185,6 +192,32 @@ virtio_gpu_get_display_info(virtio_gpu_driver_info* info)
+ }
+ 
+ 
++/*!	Asks the host for the display size it would like now, without changing
++	anything. QEMU proposes the size of its window, so this follows the
++	window when it is resized or made full screen.
++*/
++static status_t
++virtio_gpu_query_preferred_size(virtio_gpu_driver_info* info, uint32* _width,
++	uint32* _height)
++{
++	struct virtio_gpu_ctrl_hdr hdr = {};
++	struct virtio_gpu_resp_display_info displayInfo = {};
++
++	hdr.type = VIRTIO_GPU_CMD_GET_DISPLAY_INFO;
++
++	virtio_gpu_send_cmd(info, &hdr, sizeof(hdr), &displayInfo,
++		sizeof(displayInfo));
++
++	if (displayInfo.hdr.type != VIRTIO_GPU_RESP_OK_DISPLAY_INFO
++		|| !displayInfo.pmodes[0].enabled)
++		return B_ERROR;
++
++	*_width = displayInfo.pmodes[0].r.width;
++	*_height = displayInfo.pmodes[0].r.height;
++	return B_OK;
++}
++
++
+ status_t
+ virtio_gpu_get_edids(virtio_gpu_driver_info* info, int scanout)
+ {
+@@ -411,6 +444,14 @@ virtio_gpu_set_display_mode(virtio_gpu_driver_info* info, display_mode *mode)
+ {
+ 	CALLED();
+ 
++	// the frame buffer was allocated once, for the largest mode
++	if (mode->virtual_width == 0 || mode->virtual_height == 0
++		|| mode->virtual_width > info->framebufferWidth
++		|| mode->virtual_height > info->framebufferHeight
++		|| (size_t)mode->virtual_width * mode->virtual_height * 4
++			> info->framebufferSize)
++		return B_BAD_VALUE;
++
+ 	int newResourceId = info->displayResourceId + 1;
+ 
+ 	// create framebuffer area
+@@ -566,6 +607,14 @@ virtio_gpu_open(void* _info, const char* path, int openMode, void** _cookie)
+ 	if (handle == NULL)
+ 		return B_NO_MEMORY;
+ 
++	// Opening set the whole device up from scratch - a second open would
++	// have replaced the frame buffer under the first. Only the first does.
++	if (atomic_add(&info->openCount, 1) > 0) {
++		handle->info = info;
++		*_cookie = handle;
++		return B_OK;
++	}
++
+ 	info->commandDone = create_sem(1, "virtio_gpu_command");
+ 	if (info->commandDone < B_OK)
+ 		goto error;
+@@ -587,15 +636,26 @@ virtio_gpu_open(void* _info, const char* path, int openMode, void** _cookie)
+ 	if ((info->features & VIRTIO_GPU_F_EDID) != 0)
+ 		virtio_gpu_get_edids(info, 0);
+ 
+-	// so we can fit every mode
+-	info->framebufferWidth = 3840;
+-	info->framebufferHeight = 2160;
+-
+-	// create framebuffer area
+-	info->framebufferSize = 4 * info->framebufferWidth * info->framebufferHeight;
+-	info->framebufferArea = create_area("virtio_gpu framebuffer", (void**)&info->framebuffer,
+-		B_ANY_KERNEL_ADDRESS, info->framebufferSize,
+-		B_FULL_LOCK | B_CONTIGUOUS, B_READ_AREA | B_WRITE_AREA);
++	// so we can fit every mode: 8K first (a full-screen QEMU window on a
++	// large Retina display reporting its own, unscaled panel size, which
++	// can exceed 5K -- confirmed with macOS system_profiler reporting
++	// 6720x2836 on an Apple Silicon Mac Mini), falling back to 5K and then
++	// 4K as that much contiguous memory becomes harder to come by
++	static const struct { uint32 width, height; } kFramebufferSizes[] = {
++		{ 7680, 4320 }, { 5120, 2880 }, { 3840, 2160 }
++	};
++	for (size_t i = 0; i < B_COUNT_OF(kFramebufferSizes); i++) {
++		info->framebufferWidth = kFramebufferSizes[i].width;
++		info->framebufferHeight = kFramebufferSizes[i].height;
++		info->framebufferSize
++			= 4 * info->framebufferWidth * info->framebufferHeight;
++		info->framebufferArea = create_area("virtio_gpu framebuffer",
++			(void**)&info->framebuffer, B_ANY_KERNEL_ADDRESS,
++			info->framebufferSize, B_FULL_LOCK | B_CONTIGUOUS,
++			B_READ_AREA | B_WRITE_AREA);
++		if (info->framebufferArea >= B_OK)
++			break;
++	}
+ 	if (info->framebufferArea < B_OK) {
+ 		status = info->framebufferArea;
+ 		goto error;
+@@ -638,6 +698,7 @@ virtio_gpu_open(void* _info, const char* path, int openMode, void** _cookie)
+ 	return B_OK;
+ 
+ error:
++	atomic_add(&info->openCount, -1);
+ 	delete_area(info->framebufferArea);
+ 	info->framebufferArea = -1;
+ 	delete_sem(info->commandDone);
+@@ -654,6 +715,8 @@ virtio_gpu_close(void* cookie)
+ 	CALLED();
+ 
+ 	virtio_gpu_driver_info* info = handle->info;
++	if (atomic_get(&info->openCount) > 1)
++		return B_OK;
+ 	info->updateThreadRunning = false;
+ 	delete_sem(info->commandDone);
+ 	info->commandDone  = -1;
+@@ -669,6 +732,10 @@ virtio_gpu_free(void* cookie)
+ 	virtio_gpu_handle* handle = (virtio_gpu_handle*)cookie;
+ 
+ 	virtio_gpu_driver_info* info = handle->info;
++	if (atomic_add(&info->openCount, -1) > 1) {
++		free(handle);
++		return B_OK;
++	}
+ 	int32 result;
+ 	wait_for_thread(info->updateThread, &result);
+ 	info->updateThread = -1;
+@@ -740,6 +807,32 @@ virtio_gpu_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
+ 
+ 			return virtio_gpu_set_display_mode(info, &mode);
+ 		}
++
++		case VIRTIO_GPU_GET_PREFERRED_SIZE:
++		{
++			if (length != sizeof(virtio_gpu_preferred_size))
++				return B_BAD_VALUE;
++
++			virtio_gpu_preferred_size size = {};
++			{
++				MutexLocker commandLocker(&info->commandLock);
++				status_t status = virtio_gpu_query_preferred_size(info,
++					&size.width, &size.height);
++				if (status != B_OK)
++					return status;
++				// The host's EDID follows its window too (QEMU derives the
++				// physical size from it), and app_server reads the size when
++				// the mode changes - which happens after this call. Read it
++				// again, or a window that went full screen after the device
++				// was opened leaves the boot window's size, and UI scale.
++				if ((info->features & VIRTIO_GPU_F_EDID) != 0)
++					virtio_gpu_get_edids(info, 0);
++			}
++			size.max_width = info->framebufferWidth;
++			size.max_height = info->framebufferHeight;
++			return user_memcpy(buffer, &size, sizeof(size));
++		}
++
+ 		default:
+ 			ERROR("ioctl: unknown message %" B_PRIx32 "\n", op);
+ 			break;
+diff --git a/src/add-ons/kernel/file_systems/packagefs/kernel_interface.cpp b/src/add-ons/kernel/file_systems/packagefs/kernel_interface.cpp
+index 255f817b26..b8ab3442ef 100644
+--- a/src/add-ons/kernel/file_systems/packagefs/kernel_interface.cpp
++++ b/src/add-ons/kernel/file_systems/packagefs/kernel_interface.cpp
+@@ -295,6 +295,24 @@ packagefs_io(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie,
+ 	if (io_request_is_write(request))
+ 		RETURN_ERROR(B_READ_ONLY_DEVICE);
+ 
++	// Deliberately not taking the directory lock here (unlike
++	// packagefs_read_stat()/read_symlink()/access(), and unlike
++	// packagefs_read() below): this entry point is also reached
++	// reentrantly, on the same thread, from packagefs_read() itself, via
++	// node->Read() -> PackageFile::Read() -> file_cache_read() -> (cache
++	// miss) -> vfs_read_pages() -> vfs_vnode_io() dispatching straight
++	// back to this function on the same vnode. Haiku's rw_lock has no
++	// per-thread reentrancy tracking (plain atomic reader count), so a
++	// second read-lock attempt on the same directory, on the same thread
++	// that already holds one, can queue behind a writer that is waiting
++	// on that same lock -- a self-deadlock, since that writer in turn
++	// can't proceed until the outer (same-thread) read reference is
++	// dropped. packagefs_read() already holds the directory lock for the
++	// whole duration of its call into node->Read(), which covers this
++	// reentrant path too; the only callers that reach packagefs_io() NOT
++	// through packagefs_read() (e.g. mmap-backed I/O) are exactly as
++	// unprotected against a concurrent package-node swap as they were
++	// before this file had any such locking at all -- not a regression.
+ 	status_t error = node->Read(request);
+ 	notify_io_request(request, error);
+ 	return error;
+@@ -483,6 +501,24 @@ packagefs_read(fs_volume* fsVolume, fs_vnode* fsNode, void* _cookie,
+ 	if ((cookie->openMode & O_RWMASK) != O_RDONLY)
+ 		return EBADF;
+ 
++	// Held for the whole call below, including whatever it recurses into
++	// (see packagefs_io()'s comment on why *that* function must not also
++	// take this lock): without it, a concurrent package activation
++	// swapping this node's active PackageNode (Directory's write-locked
++	// AddPackageNode()/RemovePackageNode()) can be resolved mid-read, and
++	// node->Read() can fault in pages against a PackageFile whose backing
++	// file_cache is either not yet fully initialized (the incoming
++	// version) or already being torn down (the outgoing one) -- both of
++	// which can hand back zeroed pages instead of real content. Confirmed
++	// under QEMU with a NIC attached, reading registrar's own passwd DB
++	// file: a stat() reporting 127 bytes followed immediately by a
++	// read() of the same fd returning that many bytes, all zero, where
++	// the file is actually a static 43-byte entry once activation
++	// settles.
++	DirectoryReadLocker dirLocker;
++	if (!lock_directory_for_node(volume, node, dirLocker))
++		return B_NO_INIT;
++
+ 	return node->Read(offset, buffer, bufferSize);
+ }
+ 
+diff --git a/src/add-ons/kernel/network/notifications/notifications.cpp b/src/add-ons/kernel/network/notifications/notifications.cpp
+index cdb7609d55..486a6d3071 100644
+--- a/src/add-ons/kernel/network/notifications/notifications.cpp
++++ b/src/add-ons/kernel/network/notifications/notifications.cpp
+@@ -29,8 +29,6 @@ public:
+ 
+ protected:
+ 	virtual	void				LastReferenceReleased();
+-	virtual	void				FirstAdded();
+-	virtual	void				LastRemoved();
+ };
+ 
+ 
+@@ -72,24 +70,6 @@ NetNotificationService::LastReferenceReleased()
+ }
+ 
+ 
+-void
+-NetNotificationService::FirstAdded()
+-{
+-	// The reference counting doesn't work for us, as we'll have to
+-	// ensure our module stays loaded.
+-	module_info* dummy;
+-	get_module(NET_NOTIFICATIONS_MODULE_NAME, &dummy);
+-}
+-
+-
+-void
+-NetNotificationService::LastRemoved()
+-{
+-	// Give up the reference _AddListener()
+-	put_module(NET_NOTIFICATIONS_MODULE_NAME);
+-}
+-
+-
+ //	#pragma mark - User generic syscall
+ 
+ 
+@@ -169,7 +149,14 @@ notifications_std_ops(int32 op, ...)
+ net_notifications_module_info sNotificationsModule = {
+ 	{
+ 		NET_NOTIFICATIONS_MODULE_NAME,
+-		0,
++		// Never unloaded. It used to take a module reference while it had
++		// listeners, by calling get_module() from inside its own generic
++		// syscall. That deadlocked against an unload already in progress:
++		// put_module() held the module lock and waited in
++		// unregister_generic_syscall() for the syscall to return, while the
++		// syscall waited for the module lock (net_server and launch_daemon
++		// at boot).
++		B_KEEP_LOADED,
+ 		notifications_std_ops
+ 	},
+ 
+diff --git a/src/add-ons/kernel/network/protocols/tcp/TCPEndpoint.cpp b/src/add-ons/kernel/network/protocols/tcp/TCPEndpoint.cpp
+index 02cab34290..ae22fedd6a 100644
+--- a/src/add-ons/kernel/network/protocols/tcp/TCPEndpoint.cpp
++++ b/src/add-ons/kernel/network/protocols/tcp/TCPEndpoint.cpp
+@@ -328,9 +328,10 @@ enum {
+ 	FLAG_SEND_ERROR_REPORTED	= 0x800,
+ 		// a send() has reported the error that closed the connection; later
+ 		// ones fail with EPIPE (see _ClosedSendStatus())
+-	FLAG_WAS_ESTABLISHED		= 0x1000
++	FLAG_WAS_ESTABLISHED		= 0x1000,
+ 		// this connection reached ESTABLISHED; only then does a send() once
+ 		// it is CLOSED fail with the pending error or EPIPE, not ENOTCONN
++	FLAG_DELETING				= 0x2000
+ };
+ 
+ 
+@@ -490,14 +491,23 @@ TCPEndpoint::~TCPEndpoint()
+ 		put_endpoint_manager(fManager);
+ 	}
+ 
+-	mutex_destroy(&fLock);
++	// A hook the timer thread has already taken off its list is not stopped
++	// by cancel_timer(): it is about to lock fLock. Destroying the lock first
++	// left it locking a destroyed mutex, which a KDEBUG kernel panics on
++	// ("using uninitialized lock" in _RetransmitTimer). Mark the endpoint
++	// (the hooks return without re-arming anything), let any such hook run,
++	// and only then destroy the lock. Nothing else can reach the endpoint
++	// any more: it is unbound and its socket is gone.
++	fFlags |= FLAG_DELETING;
++	mutex_unlock(&fLock);
+ 
+-	// we need to wait for all timers to return
+ 	gStackModule->wait_for_timer(&fRetransmitTimer);
+ 	gStackModule->wait_for_timer(&fPersistTimer);
+ 	gStackModule->wait_for_timer(&fDelayedAcknowledgeTimer);
+ 	gStackModule->wait_for_timer(&fTimeWaitTimer);
+ 
++	mutex_destroy(&fLock);
++
+ 	gDatalinkModule->put_route(Domain(), fRoute);
+ }
+ 
+@@ -2924,7 +2934,8 @@ TCPEndpoint::_RetransmitTimer(net_timer* timer, void* _endpoint)
+ 	T(TimerTriggered(endpoint, "retransmit"));
+ 
+ 	MutexLocker locker(endpoint->fLock);
+-	if (!locker.IsLocked() || gStackModule->is_timer_active(timer))
++	if (!locker.IsLocked() || gStackModule->is_timer_active(timer)
++		|| (endpoint->fFlags & FLAG_DELETING) != 0)
+ 		return;
+ 
+ 	if (!endpoint->_Retransmit())
+@@ -2954,7 +2965,8 @@ TCPEndpoint::_PersistTimer(net_timer* timer, void* _endpoint)
+ 		return;
+ 
+ 	// the timer might not have been canceled early enough
+-	if (endpoint->State() == CLOSED)
++	if (endpoint->State() == CLOSED
++		|| (endpoint->fFlags & FLAG_DELETING) != 0)
+ 		return;
+ 
+ 	endpoint->_SendQueued(true);
+@@ -2972,7 +2984,8 @@ TCPEndpoint::_DelayedAcknowledgeTimer(net_timer* timer, void* _endpoint)
+ 		return;
+ 
+ 	// the timer might not have been canceled early enough
+-	if (endpoint->State() == CLOSED)
++	if (endpoint->State() == CLOSED
++		|| (endpoint->fFlags & FLAG_DELETING) != 0)
+ 		return;
+ 
+ 	endpoint->_SendAcknowledge();
+@@ -2986,7 +2999,7 @@ TCPEndpoint::_TimeWaitTimer(net_timer* timer, void* _endpoint)
+ 	T(TimerTriggered(endpoint, "time-wait"));
+ 
+ 	MutexLocker locker(endpoint->fLock);
+-	if (!locker.IsLocked())
++	if (!locker.IsLocked() || (endpoint->fFlags & FLAG_DELETING) != 0)
+ 		return;
+ 
+ 	if ((endpoint->fFlags & FLAG_CLOSED) == 0) {
+diff --git a/src/add-ons/translators/wonderbrush/Jamfile b/src/add-ons/translators/wonderbrush/Jamfile
+index 45bc59b438..14b1a0dded 100644
+--- a/src/add-ons/translators/wonderbrush/Jamfile
++++ b/src/add-ons/translators/wonderbrush/Jamfile
+@@ -1,6 +1,7 @@
+ SubDir HAIKU_TOP src add-ons translators wonderbrush ;
+ 
+ SubDirHdrs [ FDirName $(SUBDIR) $(DOTDOT) shared ] ;
++SubDirHdrs [ FDirName $(SUBDIR) support ] ;
+ 
+ AddResources WonderBrushTranslator : WonderBrushTranslator.rdef ;
+ 
+diff --git a/src/bin/autologin.cpp b/src/bin/autologin.cpp
+index 76c69c1f5f..c03bc774bd 100644
+--- a/src/bin/autologin.cpp
++++ b/src/bin/autologin.cpp
+@@ -8,6 +8,8 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
++#include <OS.h>
++
+ #include <LaunchRoster.h>
+ 
+ 
+@@ -20,13 +22,26 @@ main()
+ 	// TODO: This will obviously be done differently in a multi-user
+ 	// environment; we'll probably want to merge this with the standard
+ 	// login application then.
+-	struct passwd* passwd = getpwuid(0);
+-	if (passwd == NULL)
+-		return EXIT_FAILURE;
+-
+-	status_t status = BLaunchRoster().StartSession(passwd->pw_name);
+-	if (status != B_OK)
+-		return EXIT_FAILURE;
+-
+-	return EXIT_SUCCESS;
++	//
++	// Both this lookup and StartSession() below are retried together: a
++	// transient early-boot failure in either means no desktop ever appears
++	// (this is a one-shot `job`, not a `service`, so nothing else retries
++	// it), with nothing else about the boot visibly wrong. Confirmed under
++	// QEMU with a NIC attached, where other early boot work can occasionally
++	// push this past whatever either call needs to be ready for it.
++	status_t status = B_ERROR;
++	for (int attempt = 0; attempt < 30; attempt++) {
++		if (attempt > 0)
++			snooze(100000);
++
++		struct passwd* passwd = getpwuid(0);
++		if (passwd == NULL)
++			continue;
++
++		status = BLaunchRoster().StartSession(passwd->pw_name);
++		if (status == B_OK)
++			return EXIT_SUCCESS;
++	}
++
++	return EXIT_FAILURE;
+ }
+diff --git a/src/data/package_infos/generic/haiku b/src/data/package_infos/generic/haiku
+index b2e36c350f..8e997950ec 100644
+--- a/src/data/package_infos/generic/haiku
++++ b/src/data/package_infos/generic/haiku
+@@ -23,6 +23,12 @@ provides {
+ 	haiku=%HAIKU_VERSION% compat>=R1~alpha1
+ #else
+ 	haiku=%HAIKU_VERSION% compat>=R1~beta1
++#endif
++#if defined(HAIKU_PACKAGING_ARCH_arm64)
++	// The kernel and runtime_loader fixes R Chromium depends on (vm unwire on
++	// lock failure, no x86 library subdirectory lookup) are part of this
++	// system package, so it satisfies what rchromium requires.
++	haiku_rchromium_fixes=1
+ #endif
+ 	cmd:arp
+ 	cmd:chop
+diff --git a/src/kits/app/Application.cpp b/src/kits/app/Application.cpp
+index 8620dbdcc8..6e5ef3d949 100644
+--- a/src/kits/app/Application.cpp
++++ b/src/kits/app/Application.cpp
+@@ -433,7 +433,17 @@ BApplication::_InitData(const char* signature, bool initGUI, status_t* _error)
+ 		// we are pre-registered => the app info has been filled in
+ 		// Check whether we need to replace the looper port with a port
+ 		// created by the roster.
+-		if (appInfo.port >= 0 && appInfo.port != fMsgPort) {
++		// The roster gives that port to the team it launched, and exec()
++		// deletes a team's ports: an app started by a launcher script that
++		// exec()s it would adopt a dead port and spin in task_looper() on
++		// B_BAD_PORT_ID. Keep our own port then; the registrar takes
++		// whatever port CompleteRegistration() reports.
++		port_info portInfo;
++		bool rosterPortGone = appInfo.port >= 0 && appInfo.port != fMsgPort
++			&& (get_port_info(appInfo.port, &portInfo) != B_OK
++				|| portInfo.team != team);
++		if (appInfo.port >= 0 && appInfo.port != fMsgPort
++			&& !rosterPortGone) {
+ 			delete_port(fMsgPort);
+ 			fMsgPort = appInfo.port;
+ 		} else
+@@ -444,6 +454,17 @@ BApplication::_InitData(const char* signature, bool initGUI, status_t* _error)
+ 		// complete the registration
+ 		fInitError = BRoster::Private().CompleteRegistration(team, thread,
+ 						appInfo.port);
++		if (fInitError == B_OK && rosterPortGone) {
++			// The launch messages the roster sent (B_ARGV_RECEIVED,
++			// B_READY_TO_RUN) went down with its port; send them ourselves,
++			// as an app that was not pre-registered does.
++			if (__libc_argc > 1) {
++				BMessage argvMessage(B_ARGV_RECEIVED);
++				fill_argv_message(argvMessage);
++				PostMessage(&argvMessage, this);
++			}
++			PostMessage(B_READY_TO_RUN, this);
++		}
+ 	} else if (fInitError == B_OK) {
+ 		// not pre-registered -- try to register the application
+ 		team_id otherTeam = -1;
+diff --git a/src/kits/media/MediaRecorder.cpp b/src/kits/media/MediaRecorder.cpp
+index b4227875a1..e427379858 100644
+--- a/src/kits/media/MediaRecorder.cpp
++++ b/src/kits/media/MediaRecorder.cpp
+@@ -268,7 +268,15 @@ BMediaRecorder::Start(bool force)
+ 	if ((fOutputNode.kind & B_TIME_SOURCE) != 0)
+ 		err = BMediaRoster::CurrentRoster()->StartTimeSource(
+ 			fOutputNode, BTimeSource::RealTime());
+-	else
++
++	// A sound card's node is its own time source and also the producer we
++	// record from. Starting only the time source leaves the producer in
++	// B_STOPPED, and MultiAudioNode sends record buffers only while started:
++	// the recorder connects fine and then never receives a single buffer.
++	// Nothing else starts it (the media_server starts the mixer, which starts
++	// playback on its own), so start the producer here. Starting a node that
++	// already runs is harmless.
++	if (err == B_OK && (fOutputNode.kind & B_BUFFER_PRODUCER) != 0)
+ 		err = BMediaRoster::CurrentRoster()->StartNode(
+ 			fOutputNode, fNode->TimeSource()->Now());
+ 
+diff --git a/src/kits/tracker/PoseView.cpp b/src/kits/tracker/PoseView.cpp
+index c7568e2d14..3319b77f4d 100644
+--- a/src/kits/tracker/PoseView.cpp
++++ b/src/kits/tracker/PoseView.cpp
+@@ -113,6 +113,9 @@ const int32 kMaxAddPosesChunk = 50;
+ 
+ const int32 kRoomForLine = 2;
+ 
++// the UI scale desktop icon locations were saved under (float)
++static const char* kAttrLocationScale = "_trk/pinfo_scale";
++
+ const int32 kMenuTrackMargin = 20;
+ 
+ const float kSlowScrollBucket = 30;
+@@ -257,6 +260,7 @@ BPoseView::BPoseView(Model* model, uint32 viewMode)
+ 	fTextWidgetToCheck(NULL),
+ 	fActiveTextWidget(NULL),
+ 	fCachedIconSizeFrom(0),
++	fSavedLocationRatio(-1.0f),
+ 	fStateNeedsSaving(false),
+ 	fSavePoseLocations(true),
+ 	fMultipleSelection(true),
+@@ -882,6 +886,64 @@ BPoseView::SavePoseLocations(BRect* frameIfDesktop)
+ 				// TODO: fix up this mess
+ 		}
+ 	}
++
++	if (isDesktop) {
++		// remember the UI scale the locations were saved under
++		BNode node(targetModel->EntryRef());
++		float scale = CurrentLocationScale();
++		if (node.InitCheck() == B_OK) {
++			node.WriteAttr(kAttrLocationScale, B_FLOAT_TYPE, 0, &scale,
++				sizeof(scale));
++		}
++		fSavedLocationRatio = 1.0f;
++	}
++}
++
++
++/*!	The factor the icons are drawn at: the composed icon size over the one
++	the view state asks for, which follows the system font size.
++*/
++float
++BPoseView::CurrentLocationScale() const
++{
++	const uint32 unscaled = UnscaledIconSizeInt();
++	if (unscaled == 0)
++		return 1.0f;
++	return (float)IconSizeInt() / unscaled;
++}
++
++
++/*!	Desktop icon locations are pixels, saved under whatever UI scale was in
++	use then. When the scale has changed since - a larger default font on a
++	HiDPI display, say - the saved points crowd the icons together, labels
++	overlapping. This returns the factor that maps them to the current scale;
++	locations saved before the scale was recorded count as scale 1.
++*/
++float
++BPoseView::SavedLocationRatio()
++{
++	if (fSavedLocationRatio >= 0.0f)
++		return fSavedLocationRatio;
++
++	fSavedLocationRatio = 1.0f;
++	if (!IsDesktopView() || IsFilePanel() || TargetModel() == NULL
++		|| ViewMode() == kListMode)
++		return fSavedLocationRatio;
++
++	float saved = 1.0f;
++	BNode node(TargetModel()->EntryRef());
++	if (node.InitCheck() == B_OK) {
++		float value;
++		if (node.ReadAttr(kAttrLocationScale, B_FLOAT_TYPE, 0, &value,
++				sizeof(value)) == sizeof(value) && value >= 1.0f
++			&& value <= 8.0f)
++			saved = value;
++	}
++
++	const float ratio = CurrentLocationScale() / saved;
++	if (fabsf(ratio - 1.0f) > 0.01f)
++		fSavedLocationRatio = ratio;
++	return fSavedLocationRatio;
+ }
+ 
+ 
+@@ -2032,8 +2094,18 @@ BPoseView::CreatePoses(Model** models, PoseInfo* poseInfoArray, int32 count,
+ 
+ 		// set location from poseinfo if saved loc was for this dir
+ 		if (poseInfo->fInitedDirectory != -1LL) {
++			const float ratio = SavedLocationRatio();
++			if (ratio != 1.0f) {
++				// saved under another UI scale: the grid and its offset both
++				// grow with the icon size, so scaling the point keeps it on
++				// the grid
++				poseInfo->fLocation.x = roundf(poseInfo->fLocation.x * ratio);
++				poseInfo->fLocation.y = roundf(poseInfo->fLocation.y * ratio);
++			}
+ 			PinPointToValidRange(poseInfo->fLocation);
+ 			pose->SetLocation(poseInfo->fLocation, this);
++			if (ratio != 1.0f)
++				pose->SetSaveLocation();
+ 			AddToVSList(pose);
+ 		}
+ 
+diff --git a/src/kits/tracker/PoseView.h b/src/kits/tracker/PoseView.h
+index 4ae411aea4..ebabac8e28 100644
+--- a/src/kits/tracker/PoseView.h
++++ b/src/kits/tracker/PoseView.h
+@@ -801,8 +801,13 @@ private:
+ 	BTextWidget* fActiveTextWidget;
+ 
+ private:
++	float CurrentLocationScale() const;
++	float SavedLocationRatio();
++
+ 	mutable uint32 fCachedIconSizeFrom;
+ 	mutable BSize fCachedIconSize;
++	float fSavedLocationRatio;
++		// < 0 until read; see SavedLocationRatio()
+ 
+ 	typedef BView _inherited;
+ 
+diff --git a/src/preferences/screen/Constants.h b/src/preferences/screen/Constants.h
+index ae75798bd6..f9ecf1ce61 100644
+--- a/src/preferences/screen/Constants.h
++++ b/src/preferences/screen/Constants.h
+@@ -43,6 +43,7 @@ static const uint32 MAKE_INITIAL_MSG = 'mkin';
+ static const uint32 kMsgWorkspaceLayoutChanged = 'wslc';
+ static const uint32 kMsgWorkspaceColumnsChanged = 'wscc';
+ static const uint32 kMsgWorkspaceRowsChanged = 'wsrc';
++static const uint32 kMsgUIScaleChanged = 'uisc';
+ 
+ // Constants
+ extern const char* kBackgroundsSignature;
+diff --git a/src/preferences/screen/ScreenWindow.cpp b/src/preferences/screen/ScreenWindow.cpp
+index ee8f1346e3..f7dc43569b 100644
+--- a/src/preferences/screen/ScreenWindow.cpp
++++ b/src/preferences/screen/ScreenWindow.cpp
+@@ -17,10 +17,14 @@
+ 
+ #include "ScreenWindow.h"
+ 
++#include <math.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <strings.h>
+ 
++#include <algorithm>
++
+ #include <Alert.h>
+ #include <Application.h>
+ #include <Box.h>
+@@ -67,6 +71,129 @@
+ #include "multimon.h"	// the usual: DANGER WILL, ROBINSON!
+ 
+ 
++extern void _set_system_font_(const char* which, font_family family,
++	font_style style, float size);
++
++
++// #pragma mark - UI scale
++
++
++static const float kDefaultFontSize = 12.0f;
++
++
++/*!	The scale app_server picks when the UI scale is "Automatic": the display's
++	pixel density from its EDID, dpi / 110 in quarter steps from 1 to 3, or the
++	resolution alone without EDID. Keep in step with
++	Desktop::_AutomaticUIScale() in app_server.
++*/
++static float
++automatic_ui_scale()
++{
++	BScreen screen;
++	display_mode mode;
++	if (screen.GetMode(&mode) != B_OK || mode.virtual_width == 0)
++		return 1.0f;
++
++	float scale;
++	monitor_info info;
++	if (screen.GetMonitorInfo(&info) == B_OK && info.width >= 10.0f
++		&& info.width < 400.0f && info.height >= 5.0f) {
++		float dpi = mode.virtual_width / (info.width / 2.54f);
++		scale = roundf(dpi / 110.0f * 4.0f) / 4.0f;
++	} else if (mode.virtual_width >= 3840 && mode.virtual_height >= 2160)
++		scale = 2.0f;
++	else if (mode.virtual_width > 1920 && mode.virtual_height > 1080)
++		scale = 1.5f;
++	else
++		scale = 1.0f;
++
++	return std::max(1.0f, std::min(scale, 3.0f));
++}
++
++
++static status_t
++user_settings_path(BPath& path, const char* leaf)
++{
++	status_t status = find_directory(B_USER_SETTINGS_DIRECTORY, &path);
++	if (status == B_OK)
++		status = path.Append(leaf);
++	return status;
++}
++
++
++/*!	app_server reads this file at startup: "auto" makes it size the fonts by
++	automatic_ui_scale() instead of the saved sizes.
++*/
++static bool
++ui_scale_is_automatic()
++{
++	BPath path;
++	if (user_settings_path(path, "system/app_server/ui_scale") != B_OK)
++		return false;
++
++	BFile file(path.Path(), B_READ_ONLY);
++	char buffer[4];
++	return file.Read(buffer, sizeof(buffer)) == (ssize_t)sizeof(buffer)
++		&& memcmp(buffer, "auto", 4) == 0;
++}
++
++
++static void
++set_ui_scale_automatic(bool automatic)
++{
++	BPath path;
++	if (user_settings_path(path, "system/app_server/ui_scale") != B_OK)
++		return;
++
++	if (!automatic) {
++		BEntry(path.Path()).Remove();
++		return;
++	}
++
++	BFile file(path.Path(), B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
++	file.Write("auto\n", 5);
++}
++
++
++/*!	On QEMU's virtio-gpu, rretina_resize (renku-retina) sizes the screen to
++	the host window times this factor; a Retina Mac shows the window in
++	points, so a factor of 2 puts one guest pixel on each physical pixel.
++	The UI scale is used for it, so the desktop keeps its size on the host
++	and gets sharper.
++*/
++static void
++set_host_scale(float scale)
++{
++	BPath path;
++	if (user_settings_path(path, "rretina_resize") != B_OK)
++		return;
++
++	BFile file(path.Path(), B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
++	char line[32];
++	int length = snprintf(line, sizeof(line), "host_scale %g\n", scale);
++	file.Write(line, length);
++}
++
++
++static void
++set_system_font_size(const char* which, const BFont* font, float size)
++{
++	font_family family;
++	font_style style;
++	font->GetFamilyAndStyle(&family, &style);
++	_set_system_font_(which, family, style, size);
++}
++
++
++static void
++restart_desktop()
++{
++	// launch_daemon starts them again
++	BMessenger("application/x-vnd.Be-TRAK").SendMessage(B_QUIT_REQUESTED);
++	BMessenger("application/x-vnd.Be-TSKB").SendMessage(B_QUIT_REQUESTED);
++}
++
++
+ #undef B_TRANSLATION_CONTEXT
+ #define B_TRANSLATION_CONTEXT "Screen"
+ 
+@@ -560,6 +687,29 @@ ScreenWindow::ScreenWindow(ScreenSettings* settings)
+ 			fTVStandardField->Hide();
+ 	}
+ 
++	fUIScaleMenu = new BPopUpMenu(B_TRANSLATE("Custom"));
++	{
++		const struct {
++			const char*	label;
++			float		scale;
++		} kScales[] = {
++			{ B_TRANSLATE("Automatic"), 0.0f },
++			{ "100%", 1.0f },
++			{ "150%", 1.5f },
++			{ "200%", 2.0f },
++		};
++		for (size_t i = 0; i < sizeof(kScales) / sizeof(kScales[0]); i++) {
++			BMessage* message = new BMessage(kMsgUIScaleChanged);
++			message->AddFloat("scale", kScales[i].scale);
++			fUIScaleMenu->AddItem(new BMenuItem(kScales[i].label, message));
++			if (i == 0)
++				fUIScaleMenu->AddSeparatorItem();
++		}
++	}
++	fUIScaleField = new BMenuField("UIScaleMenu", B_TRANSLATE("UI scale:"),
++		fUIScaleMenu);
++	fUIScaleField->SetAlignment(B_ALIGN_RIGHT);
++
+ 	BLayoutBuilder::Group<>(outerControlsView)
+ 		.AddGrid(B_USE_DEFAULT_SPACING, B_USE_SMALL_SPACING)
+ 			.Add(fResolutionField->CreateLabelLayoutItem(), 0, 0)
+@@ -576,6 +726,8 @@ ScreenWindow::ScreenWindow(ScreenSettings* settings)
+ 			.Add(fUseLaptopPanelField->CreateMenuBarLayoutItem(), 1, 5)
+ 			.Add(fTVStandardField->CreateLabelLayoutItem(), 0, 6)
+ 			.Add(fTVStandardField->CreateMenuBarLayoutItem(), 1, 6)
++			.Add(fUIScaleField->CreateLabelLayoutItem(), 0, 7)
++			.Add(fUIScaleField->CreateMenuBarLayoutItem(), 1, 7)
+ 		.End();
+ 
+ 	// TODO: we don't support getting the screen's preferred settings
+@@ -614,6 +766,7 @@ ScreenWindow::ScreenWindow(ScreenSettings* settings)
+ 		.SetInsets(B_USE_WINDOW_SPACING);
+ 
+ 	_UpdateControls();
++	_MarkUIScale();
+ 	_UpdateMonitor();
+ 
+ 	MoveOnScreen();
+@@ -1001,6 +1154,18 @@ ScreenWindow::ScreenChanged(BRect frame, color_space mode)
+ 		MoveTo((frame.Width() - Frame().Width()) / 2,
+ 			(frame.Height() - Frame().Height()) / 2);
+ 	}
++
++	// The mode can change without us: rretina_resize follows the QEMU window
++	// it runs in. (Our own _Apply() has set fActive by the time this
++	// arrives.) Show what the screen has now, and take it as the mode to
++	// revert to - reverting to the old one would only fight the window.
++	if ((int32)frame.IntegerWidth() + 1 != fActive.width
++		|| (int32)frame.IntegerHeight() + 1 != fActive.height) {
++		fScreenMode.UpdateOriginalModes();
++		_UpdateActiveMode();
++		fScreenMode.Get(fOriginal);
++		_CheckApplyEnabled();
++	}
+ }
+ 
+ 
+@@ -1218,6 +1383,14 @@ ScreenWindow::MessageReceived(BMessage* message)
+ 			_Apply();
+ 			break;
+ 
++		case kMsgUIScaleChanged:
++		{
++			float scale;
++			if (message->FindFloat("scale", &scale) == B_OK)
++				_SetUIScale(scale);
++			break;
++		}
++
+ 		case MAKE_INITIAL_MSG:
+ 			// user pressed "keep" in confirmation dialog
+ 			fModified = true;
+@@ -1465,3 +1638,74 @@ ScreenWindow::_Apply()
+ 		alert->Go();
+ 	}
+ }
++
++
++/*!	Sets the UI scale - the size of the default fonts, which controls,
++	window borders, icons and the cursor all follow - to \a scale, or to the
++	automatic one for 0.
++*/
++void
++ScreenWindow::_SetUIScale(float scale)
++{
++	const bool automatic = scale <= 0.0f;
++	if (automatic)
++		scale = automatic_ui_scale();
++
++	const float size = roundf(kDefaultFontSize * scale);
++	set_system_font_size("plain", be_plain_font, size);
++	set_system_font_size("bold", be_bold_font, size);
++	set_system_font_size("fixed", be_fixed_font, size);
++
++	menu_info info;
++	if (get_menu_info(&info) == B_OK) {
++		info.font_size = size;
++		set_menu_info(&info);
++	}
++
++	set_ui_scale_automatic(automatic);
++	set_host_scale(automatic ? 1.0f : scale);
++	_MarkUIScale();
++
++	BAlert* alert = new BAlert(B_TRANSLATE("UI scale"),
++		B_TRANSLATE("The new scale applies to applications started from now "
++			"on. Restart Tracker and Deskbar now to apply it to the desktop?"),
++		B_TRANSLATE("Later"), B_TRANSLATE("Restart desktop"));
++	alert->SetShortcut(0, B_ESCAPE);
++	if (alert->Go() == 1)
++		restart_desktop();
++}
++
++
++void
++ScreenWindow::_MarkUIScale()
++{
++	BMenuItem* marked = NULL;
++	if (ui_scale_is_automatic())
++		marked = fUIScaleMenu->ItemAt(0);
++	else {
++		// the menu font size is app_server's current one (be_plain_font
++		// is this application's copy from its start)
++		menu_info info;
++		float size = kDefaultFontSize;
++		if (get_menu_info(&info) == B_OK)
++			size = info.font_size;
++		for (int32 i = 0; BMenuItem* item = fUIScaleMenu->ItemAt(i); i++) {
++			float scale;
++			if (item->Message() != NULL
++				&& item->Message()->FindFloat("scale", &scale) == B_OK
++				&& scale > 0.0f
++				&& roundf(kDefaultFontSize * scale) == size) {
++				marked = item;
++				break;
++			}
++		}
++	}
++
++	if (marked != NULL)
++		marked->SetMarked(true);
++	else {
++		if (BMenuItem* item = fUIScaleMenu->FindMarked())
++			item->SetMarked(false);
++		fUIScaleField->MenuItem()->SetLabel(B_TRANSLATE("Custom"));
++	}
++}
+diff --git a/src/preferences/screen/ScreenWindow.h b/src/preferences/screen/ScreenWindow.h
+index fa465bf52b..b4858fb347 100644
+--- a/src/preferences/screen/ScreenWindow.h
++++ b/src/preferences/screen/ScreenWindow.h
+@@ -60,6 +60,9 @@ private:
+ 
+ 			void			_Apply();
+ 
++			void			_SetUIScale(float scale);
++			void			_MarkUIScale();
++
+ 			status_t		_WriteVesaModeFile(const screen_mode& mode) const;
+ 			bool			_IsVesa() const { return fIsVesa; }
+ 
+@@ -95,6 +98,8 @@ private:
+ 			BMenuField*		fUseLaptopPanelField;
+ 			BPopUpMenu*		fTVStandardMenu;
+ 			BMenuField*		fTVStandardField;
++			BPopUpMenu*		fUIScaleMenu;
++			BMenuField*		fUIScaleField;
+ 
+ 			BSlider*		fBrightnessSlider;
+ 
+diff --git a/src/servers/app/Desktop.cpp b/src/servers/app/Desktop.cpp
+index ffaee878b1..b0c563cf50 100644
+--- a/src/servers/app/Desktop.cpp
++++ b/src/servers/app/Desktop.cpp
+@@ -21,14 +21,18 @@
+ 
+ #include "Desktop.h"
+ 
++#include <math.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include <syslog.h>
+ 
++#include <algorithm>
++
+ #include <Debug.h>
+ #include <debugger.h>
+ #include <DirectWindow.h>
+ #include <Entry.h>
++#include <File.h>
+ #include <FindDirectory.h>
+ #include <Message.h>
+ #include <MessageFilter.h>
+@@ -486,6 +490,68 @@ Desktop::RegisterListener(DesktopListener* listener)
+ 
+ /*!	This method is allowed to throw exceptions.
+ */
++/*!	The factor the default fonts - and with them everything that scales by
++	the font size: controls, window borders, icons, the cursor - are scaled by
++	when the user has not chosen font sizes. It follows the display's pixel
++	density when the display tells its size (EDID), in steps of a quarter
++	between 1 and 3: 110 dpi is still comfortable at the unscaled 12 pt, so a
++	27" 2560x1440 panel (109 dpi) stays at 1, a 13" 2560x1600 one (227 dpi)
++	gets 2, and a 15" 3840x2160 one (282 dpi) 2.5. Displays without EDID (a
++	firmware frame buffer) fall back to the resolution alone.
++*/
++/*static*/ float
++Desktop::_AutomaticUIScale(Screen* screen)
++{
++	display_mode mode;
++	screen->GetMode(mode);
++	if (mode.virtual_width == 0)
++		return 1.0f;
++
++	float scale;
++	monitor_info info;
++	if (screen->GetMonitorInfo(info) == B_OK && info.width >= 10.0f
++		&& info.width < 400.0f && info.height >= 5.0f) {
++		// EDID sizes are in cm; anything outside that range is an aspect
++		// ratio, a projector, or garbage
++		float dpi = mode.virtual_width / (info.width / 2.54f);
++		scale = roundf(dpi / 110.0f * 4.0f) / 4.0f;
++		syslog(LOG_INFO, "app_server: %ux%u on a %.0fx%.0f cm display, "
++			"%.0f dpi: UI scale %.2f\n", mode.virtual_width,
++			mode.virtual_height, info.width, info.height, dpi, scale);
++	} else {
++		if (mode.virtual_width >= 3840 && mode.virtual_height >= 2160)
++			scale = 2.0f;
++		else if (mode.virtual_width > 1920 && mode.virtual_height > 1080)
++			scale = 1.5f;
++		else
++			scale = 1.0f;
++		syslog(LOG_INFO, "app_server: %ux%u, display size unknown: "
++			"UI scale %.2f\n", mode.virtual_width, mode.virtual_height, scale);
++	}
++
++	return std::max(1.0f, std::min(scale, 3.0f));
++}
++
++
++/*!	Appearance's "UI scale: Automatic" leaves "auto" in this file: the fonts
++	are then sized by _AutomaticUIScale() on every start, whatever sizes were
++	saved, so the scale follows the display the system is booted on.
++*/
++/*static*/ bool
++Desktop::_UIScaleIsAutomatic()
++{
++	BPath path;
++	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) != B_OK
++		|| path.Append("system/app_server/ui_scale") != B_OK)
++		return false;
++
++	BFile file(path.Path(), B_READ_ONLY);
++	char buffer[4];
++	return file.Read(buffer, sizeof(buffer)) == (ssize_t)sizeof(buffer)
++		&& memcmp(buffer, "auto", 4) == 0;
++}
++
++
+ status_t
+ Desktop::Init()
+ {
+@@ -540,21 +606,18 @@ Desktop::Init()
+ 			HWInterface()->SetBrightness(stored->brightness);
+ 	}
+ 
+-	// now that the mode is set, see if we should increase the default font size
+-	if (fSettings->DefaultPlainFont() == *gFontManager->DefaultPlainFont()
+-			&& !fSettings->DidLoadFontSettings()) {
+-		float fontSize = fSettings->DefaultPlainFont().Size();
++	// now that the mode is set, see if we should increase the default font
++	// size: when no sizes were chosen, or the UI scale is set to automatic
++	const bool automaticScale = _UIScaleIsAutomatic();
++	if (automaticScale
++		|| (fSettings->DefaultPlainFont() == *gFontManager->DefaultPlainFont()
++			&& !fSettings->DidLoadFontSettings())) {
++		float fontSize = automaticScale
++			? DEFAULT_FONT_SIZE : fSettings->DefaultPlainFont().Size();
+ 		gScreenManager->Lock();
+ 		Screen* screen = gScreenManager->ScreenAt(0);
+-		if (screen != NULL) {
+-			display_mode mode;
+-			screen->GetMode(mode);
+-
+-			if (mode.virtual_width > 3840 && mode.virtual_height > 2160)
+-				fontSize *= 2.0f;
+-			else if (mode.virtual_width > 1920 && mode.virtual_height > 1080)
+-				fontSize *= 1.5f;
+-		}
++		if (screen != NULL)
++			fontSize *= _AutomaticUIScale(screen);
+ 		gScreenManager->Unlock();
+ 
+ 		// modify settings without saving them
+diff --git a/src/servers/app/Desktop.h b/src/servers/app/Desktop.h
+index 1657262b0e..0237840f5f 100644
+--- a/src/servers/app/Desktop.h
++++ b/src/servers/app/Desktop.h
+@@ -276,6 +276,8 @@ private:
+ 
+ 			void				_FlushPendingColors();
+ 
++	static	float				_AutomaticUIScale(Screen* screen);
++	static	bool				_UIScaleIsAutomatic();
+ 			void				_LaunchInputServer();
+ 			void				_GetLooperName(char* name, size_t size);
+ 			void				_PrepareQuit();
+diff --git a/src/servers/app/PictureBoundingBoxPlayer.cpp b/src/servers/app/PictureBoundingBoxPlayer.cpp
+index f6164eb45a..2110a6f025 100644
+--- a/src/servers/app/PictureBoundingBoxPlayer.cpp
++++ b/src/servers/app/PictureBoundingBoxPlayer.cpp
+@@ -12,6 +12,7 @@
+ #include "PictureBoundingBoxPlayer.h"
+ 
+ #include <new>
++#include <math.h>
+ #include <stdio.h>
+ 
+ #include "DrawState.h"
+@@ -697,7 +698,16 @@ void
+ BoundingBoxCallbacks::SetFontShear(float shear)
+ {
+ 	ServerFont font;
+-	font.SetShear(shear);
++	// The picture stores the shear as (degrees - 90) in radians -- see
++	// PictureDataWriter's WriteSetFontShear in ServerPicture.cpp -- so a font
++	// with no shear at all arrives here as 0.0. Setting that as the shear in
++	// degrees, which is what this used to do, leaves the draw state's font at
++	// 0 degrees, and ServerFont::EmbeddedTransformation then computes
++	// tan((90 - 0) degrees), which is 1.6e16. Every glyph x coordinate in the
++	// bounding box comes out around 1e17 after that, while y stays correct,
++	// because the skew only feeds x. CanvasCallbacks::SetFontShear already
++	// converts; this is the same conversion.
++	font.SetShear(shear * (180 / M_PI) + 90);
+ 	fState->GetDrawState()->SetFont(font, B_FONT_SHEAR);
+ }
+ 
+@@ -895,9 +905,60 @@ void
+ BoundingBoxCallbacks::DrawStringLocations(const char* string, size_t length,
+ 	const BPoint locations[], size_t locationCount)
+ {
+-	// TODO
+-}
++	TRACE_BB("%p string locations (%ld locations)\n", fState, locationCount);
++
++	// Without this, text drawn with per-glyph locations contributes nothing to
++	// a layer's bounding box. A layer holding only such text then gets an
++	// invalid box, Layer::RenderToBitmap returns NULL, and the whole layer is
++	// dropped; a layer holding text plus one other shape gets a box covering
++	// only the shape. That is what made every element with opacity < 1
++	// invisible in WebPositive, which draws all of its text through
++	// BView::DrawString(const char*, const BPoint[], int32).
++
++	if (locationCount == 0 || string == NULL || length == 0)
++		return;
++
++	ServerFont font = fState->GetDrawState()->Font();
++
++	int32 numChars = (int32)locationCount;
++	BStackOrHeapArray<BRect, 64> boxes(numChars);
++	if (!boxes.IsValid())
++		return;
+ 
++	// A glyph with no outline -- a space -- is reported through
++	// ConsumeEmptyGlyph, which writes nothing into the array, so the entries
++	// have to start out recognisably empty or the union picks up whatever the
++	// stack held.
++	for (int32 i = 0; i < numChars; i++)
++		boxes[i] = BRect(0, 0, -1, -1);
++
++	escapement_delta delta = { 0.0, 0.0 };
++	if (font.GetBoundingBoxes(string, (int32)length, numChars, boxes, false,
++			B_SCREEN_METRIC, delta, false) != B_OK) {
++		return;
++	}
++
++	// The boxes come back relative to each glyph's own origin.
++	BRect rect(0, 0, -1, -1);
++	for (int32 i = 0; i < numChars; i++) {
++		if (!boxes[i].IsValid())
++			continue;
++		BRect box = boxes[i].OffsetByCopy(locations[i]);
++		rect = rect.IsValid() ? (rect | box) : box;
++	}
++	if (!rect.IsValid())
++		return;
++
++	// A pixel of slack for antialiasing, which reaches outside the glyph box.
++	rect.InsetBy(-1, -1);
++
++	fState->PenToLocalTransform().Apply(&rect);
++	fState->IncludeRect(rect);
++
++	BPoint location = locations[locationCount - 1];
++	fState->PenToLocalTransform().Apply(&location);
++	fState->GetDrawState()->SetPenLocation(location);
++}
+ 
+ void
+ BoundingBoxCallbacks::SetFillRule(int32 fillRule)
+diff --git a/src/servers/app/font/GlyphLayoutEngine.h b/src/servers/app/font/GlyphLayoutEngine.h
+index 85ecf015be..1a59419d84 100644
+--- a/src/servers/app/font/GlyphLayoutEngine.h
++++ b/src/servers/app/font/GlyphLayoutEngine.h
+@@ -419,6 +419,13 @@ GlyphLayoutEngine::PopulateFallbacks(
+ 		"Noto Sans",
+ 		"Noto Sans Thai",
+ 		"Noto Sans CJK JP",
++		// All Noto Sans CJK variants carry the same Hangul, kana and Han
++		// glyphs. Where the JP one cannot be had -- HaikuPorts ships it as a
++		// variable font, which an older freetype cannot load, so RENKU arm64
++		// installs the static KR faces instead -- any of the others will do.
++		"Noto Sans CJK KR",
++		"Noto Sans CJK SC",
++		"Noto Sans CJK TC",
+ 		"Noto Sans Cherokee",
+ 		"Noto Sans Symbols",
+ 		"Noto Sans Symbols 2",
+diff --git a/src/servers/launch/Job.cpp b/src/servers/launch/Job.cpp
+index b696c48674..3b46ec20e1 100644
+--- a/src/servers/launch/Job.cpp
++++ b/src/servers/launch/Job.cpp
+@@ -30,6 +30,7 @@ Job::Job(const char* name)
+ 	fLaunching(false),
+ 	fInitStatus(B_NO_INIT),
+ 	fTeam(-1),
++	fLastLaunchTime(0),
+ 	fDefaultPort(-1),
+ 	fToken((uint32)B_PREFERRED_TOKEN),
+ 	fLaunchStatus(B_NO_INIT),
+@@ -50,6 +51,7 @@ Job::Job(const Job& other)
+ 	fLaunching(other.IsLaunching()),
+ 	fInitStatus(B_NO_INIT),
+ 	fTeam(-1),
++	fLastLaunchTime(0),
+ 	fDefaultPort(-1),
+ 	fToken((uint32)B_PREFERRED_TOKEN),
+ 	fLaunchStatus(B_NO_INIT),
+@@ -306,6 +308,13 @@ Job::Team() const
+ }
+ 
+ 
++bigtime_t
++Job::LastLaunchTime() const
++{
++	return fLastLaunchTime;
++}
++
++
+ const PortMap&
+ Job::Ports() const
+ {
+@@ -351,6 +360,8 @@ Job::SetDefaultPort(port_id port)
+ status_t
+ Job::Launch()
+ {
++	fLastLaunchTime = system_time();
++
+ 	// Build environment
+ 
+ 	std::vector<const char*> environment;
+diff --git a/src/servers/launch/Job.h b/src/servers/launch/Job.h
+index aac20fcae5..7a5cfd602f 100644
+--- a/src/servers/launch/Job.h
++++ b/src/servers/launch/Job.h
+@@ -81,6 +81,8 @@ public:
+ 
+ 			team_id				Team() const;
+ 
++			bigtime_t			LastLaunchTime() const;
++
+ 			const PortMap&		Ports() const;
+ 			port_id				Port(const char* name = NULL) const;
+ 
+@@ -134,6 +136,7 @@ private:
+ 			PortMap				fPortMap;
+ 			status_t			fInitStatus;
+ 			team_id				fTeam;
++			bigtime_t			fLastLaunchTime;
+ 			port_id				fDefaultPort;
+ 			uint32				fToken;
+ 			status_t			fLaunchStatus;
+diff --git a/src/servers/launch/LaunchDaemon.cpp b/src/servers/launch/LaunchDaemon.cpp
+index 5e30134bde..33ee3e56d1 100644
+--- a/src/servers/launch/LaunchDaemon.cpp
++++ b/src/servers/launch/LaunchDaemon.cpp
+@@ -20,6 +20,7 @@
+ #include <driver_settings.h>
+ #include <Entry.h>
+ #include <File.h>
++#include <MessageRunner.h>
+ #include <ObjectList.h>
+ #include <Path.h>
+ #include <PathFinder.h>
+@@ -587,8 +588,26 @@ LaunchDaemon::MessageReceived(BMessage* message)
+ 					status_t status = rosterPrivate.IsShutDownInProgress(
+ 						&inProgress);
+ 					if (status != B_OK || !inProgress) {
+-						// TODO: take restart throttle into account
+-						_LaunchJob(job);
++						// Services that exit again right after being
++						// launched (for example because something they
++						// depend on, like a network link, isn't ready yet)
++						// must not be relaunched as fast as the system can
++						// manage: with no minimum interval between
++						// attempts, a service stuck failing on every
++						// launch starves the rest of the system of CPU
++						// time in a tight respawn loop instead of a few
++						// retries a second.
++						static const bigtime_t kMinRestartInterval = 1000000;
++						bigtime_t elapsed
++							= system_time() - job->LastLaunchTime();
++						if (elapsed >= kMinRestartInterval) {
++							_LaunchJob(job);
++						} else {
++							BMessage restart(kMsgRestartJob);
++							restart.AddString("name", job->Name());
++							BMessageRunner::StartSending(BMessenger(this),
++								&restart, kMinRestartInterval - elapsed, 1);
++						}
+ 					}
+ 				}
+ 			}
+@@ -687,6 +706,20 @@ LaunchDaemon::MessageReceived(BMessage* message)
+ 			_HandleGetLaunchLog(message);
+ 			break;
+ 
++		case kMsgRestartJob:
++		{
++			// A throttled service restart (see B_SYSTEM_OBJECT_UPDATE
++			// above) is now due.
++			const char* name = message->GetString("name");
++			if (name == NULL)
++				break;
++
++			Job* job = FindJob(name);
++			if (job != NULL && !job->IsRunning())
++				_LaunchJob(job);
++			break;
++		}
++
+ 		case kMsgEventTriggered:
+ 		{
+ 			// An internal event has been triggered.
+diff --git a/src/servers/launch/LaunchDaemon.h b/src/servers/launch/LaunchDaemon.h
+index ace8a9fbbc..44e153d654 100644
+--- a/src/servers/launch/LaunchDaemon.h
++++ b/src/servers/launch/LaunchDaemon.h
+@@ -10,6 +10,7 @@
+ 
+ 
+ static const uint32 kMsgEventTriggered = 'ldet';
++static const uint32 kMsgRestartJob = 'ldrj';
+ 
+ 
+ #endif // LAUNCH_DAEMON_H
+diff --git a/src/servers/media/media_server.cpp b/src/servers/media/media_server.cpp
+index 561eeec68a..6377f46940 100644
+--- a/src/servers/media/media_server.cpp
++++ b/src/servers/media/media_server.cpp
+@@ -190,30 +190,42 @@ ServerApp::ArgvReceived(int32 argc, char **argv)
+ void
+ ServerApp::_LaunchAddOnServer()
+ {
+-	// Try to launch media_addon_server by mime signature.
+-	// If it fails (for example on the Live CD, where the executable
+-	// hasn't yet been mimesetted), try from this application's
+-	// directory
+-	status_t err = be_roster->Launch(B_MEDIA_ADDON_SERVER_SIGNATURE);
+-	if (err == B_OK)
+-		return;
++	// Try to launch media_addon_server by mime signature. If it fails (for
++	// example on the Live CD, where the executable hasn't yet been
++	// mimesetted, or early at boot, where the registrar's MIME database and
++	// app list may not be fully populated yet), try from this application's
++	// directory. Retry both for a few seconds before giving up: this is a
++	// one-time startup race, not a hard dependency failure, and giving up on
++	// the first attempt turned media_server into the most eager thing to
++	// fail during a boot that's merely running a little behind (confirmed
++	// under QEMU with a NIC attached, where other early boot steps can push
++	// this race just far enough to lose).
++	status_t err = B_ERROR;
++	for (int attempt = 0; attempt < 20; attempt++) {
++		if (attempt > 0)
++			snooze(100000);
++
++		err = be_roster->Launch(B_MEDIA_ADDON_SERVER_SIGNATURE);
++		if (err == B_OK)
++			return;
+ 
+-	app_info info;
+-	BEntry entry;
+-	BDirectory dir;
+-	entry_ref ref;
+-
+-	err = GetAppInfo(&info);
+-	err |= entry.SetTo(&info.ref);
+-	err |= entry.GetParent(&entry);
+-	err |= dir.SetTo(&entry);
+-	err |= entry.SetTo(&dir, "media_addon_server");
+-	err |= entry.GetRef(&ref);
+-
+-	if (err == B_OK)
+-		be_roster->Launch(&ref);
+-	if (err == B_OK)
+-		return;
++		app_info info;
++		BEntry entry;
++		BDirectory dir;
++		entry_ref ref;
++
++		err = GetAppInfo(&info);
++		err |= entry.SetTo(&info.ref);
++		err |= entry.GetParent(&entry);
++		err |= dir.SetTo(&entry);
++		err |= entry.SetTo(&dir, "media_addon_server");
++		err |= entry.GetRef(&ref);
++
++		if (err == B_OK)
++			err = be_roster->Launch(&ref);
++		if (err == B_OK)
++			return;
++	}
+ 
+ 	BAlert* alert = new BAlert("media_server", "Launching media_addon_server "
+ 		"failed.\n\nmedia_server will terminate", "OK");
+diff --git a/src/system/boot/platform/efi/arch/arm64/arch_acpi.cpp b/src/system/boot/platform/efi/arch/arm64/arch_acpi.cpp
+index dae8308bc9..cad3cd9eb1 100644
+--- a/src/system/boot/platform/efi/arch/arm64/arch_acpi.cpp
++++ b/src/system/boot/platform/efi/arch/arm64/arch_acpi.cpp
+@@ -94,6 +94,20 @@ arch_handle_acpi()
+ 		arm64_handle_acpi_fadt(fadt->arm_boot_arch);
+ 	}
+ 
++	// QEMU's virt machine describes its PL031 RTC only in the DSDT (device
++	// ARMH0011), which this loader does not interpret, and EDK2 withholds the
++	// device tree once ACPI is in use, so the FDT path in arch_dtb.cpp never
++	// sees it. The virt memory map is fixed, so when the firmware is QEMU's
++	// (OEM id "BOCHS ") use the known address. Any other firmware gets no RTC
++	// rather than a guess.
++	addr_range &rtc = gKernelArgs.arch_args.pl031_rtc;
++	if (rtc.size == 0 && fadt != NULL
++		&& memcmp(fadt->header.oem_id, "BOCHS ", 6) == 0) {
++		rtc.start = 0x09010000;
++		rtc.size = 0x1000;
++		dprintf("assuming QEMU virt pl031 rtc at %#" B_PRIx64 "\n", rtc.start);
++	}
++
+ 	acpi_madt *madt = (acpi_madt*)acpi_find_table(ACPI_MADT_SIGNATURE);
+ 	if (madt != NULL) {
+ 		uint64 gicc_base = 0;
+diff --git a/src/system/boot/platform/efi/arch/arm64/arch_dtb.cpp b/src/system/boot/platform/efi/arch/arm64/arch_dtb.cpp
+index b0257341bb..c6daaa9be3 100644
+--- a/src/system/boot/platform/efi/arch/arm64/arch_dtb.cpp
++++ b/src/system/boot/platform/efi/arch/arm64/arch_dtb.cpp
+@@ -55,6 +55,16 @@ arch_handle_fdt(const void* fdt, int node)
+ 	if (compatible == NULL)
+ 		return;
+ 
++	// The kernel has no libfdt of its own, so the PL031 RTC is located here
++	// and handed over through kernel_args, the same way the UART is.
++	addr_range &rtc = gKernelArgs.arch_args.pl031_rtc;
++	if (rtc.size == 0 && dtb_has_fdt_string(compatible, compatibleLen, "arm,pl031")) {
++		if (dtb_get_reg(fdt, node, 0, rtc)) {
++			dprintf("discovered pl031 rtc at %#" B_PRIx64 "\n", rtc.start);
++		} else
++			rtc.size = 0;
++	}
++
+ 	intc_info &interrupt_controller = gKernelArgs.arch_args.interrupt_controller;
+ 	if (interrupt_controller.kind[0] == 0) {
+ 		for (uint32 i = 0; i < B_COUNT_OF(kSupportedInterruptControllers); i++) {
+diff --git a/src/system/kernel/arch/arm64/VMSAv8TranslationMap.cpp b/src/system/kernel/arch/arm64/VMSAv8TranslationMap.cpp
+index c4ca593238..b7d74724c3 100644
+--- a/src/system/kernel/arch/arm64/VMSAv8TranslationMap.cpp
++++ b/src/system/kernel/arch/arm64/VMSAv8TranslationMap.cpp
+@@ -151,9 +151,14 @@ VMSAv8TranslationMap::~VMSAv8TranslationMap()
+ 		}
+ 	}
+ 
+-	vm_page_reservation reservation = {};
+-	FreeTable(fPageTable, 0, fInitialLevel, &reservation);
+-	vm_page_unreserve_pages(&reservation);
++	// A user map gets its top-level table on the first Map() call, so one
++	// destroyed before anything was mapped -- fork_team() failing for lack
++	// of memory -- has none, and FreeTable(0) would walk physical page 0.
++	if (fPageTable != 0) {
++		vm_page_reservation reservation = {};
++		FreeTable(fPageTable, 0, fInitialLevel, &reservation);
++		vm_page_unreserve_pages(&reservation);
++	}
+ }
+ 
+ 
+diff --git a/src/system/kernel/arch/arm64/arch_cpu.cpp b/src/system/kernel/arch/arm64/arch_cpu.cpp
+index b1ac3478a6..a3a932d1b0 100644
+--- a/src/system/kernel/arch/arm64/arch_cpu.cpp
++++ b/src/system/kernel/arch/arm64/arch_cpu.cpp
+@@ -104,7 +104,7 @@ arch_cpu_sync_icache(void *address, size_t len)
+ 	uint64_t ctr_el0 = 0;
+ 	asm volatile ("mrs\t%0, ctr_el0":"=r" (ctr_el0));
+ 
+-	uint64_t icache_line_size = 4 << (ctr_el0 << 0xF);
++	uint64_t icache_line_size = 4 << (ctr_el0 & 0xF);
+ 	uint64_t dcache_line_size = 4 << ((ctr_el0 >> 16) & 0xF);
+ 	uint64_t addr = (uint64_t)address;
+ 	uint64_t end = addr + len;
+diff --git a/src/system/kernel/arch/arm64/arch_real_time_clock.cpp b/src/system/kernel/arch/arm64/arch_real_time_clock.cpp
+index a0ee708356..e4fdd814cd 100644
+--- a/src/system/kernel/arch/arm64/arch_real_time_clock.cpp
++++ b/src/system/kernel/arch/arm64/arch_real_time_clock.cpp
+@@ -1,17 +1,67 @@
+ /*
+- * Copyright 2019 Haiku, Inc. All Rights Reserved.
++ * Copyright 2019-2026 Haiku, Inc. All rights reserved.
+  * Distributed under the terms of the MIT License.
+  */
++
++
+ #include <arch/real_time_clock.h>
+ 
++#include <boot/kernel_args.h>
+ #include <real_time_clock.h>
+ #include <real_time_data.h>
+ #include <smp.h>
++#include <vm/vm.h>
++
++
++// ARM PrimeCell PL031 real-time clock. QEMU's virt machine has one, and
++// without it the kernel has no time source at all and boots into 1970,
++// which breaks every TLS certificate check. The boot loader finds the
++// device in the device tree and passes its registers in kernel_args.
++#define PL031_RTCDR		0x000	// data: seconds since the epoch
++#define PL031_RTCLR		0x008	// load: writing sets the counter
++#define PL031_RTCCR		0x00c	// control: bit 0 enables the counter
++
++static volatile uint8* sPL031 = NULL;
++
++
++static inline uint32
++pl031_read(uint32 reg)
++{
++	return *(volatile uint32*)(sPL031 + reg);
++}
++
++
++static inline void
++pl031_write(uint32 reg, uint32 value)
++{
++	*(volatile uint32*)(sPL031 + reg) = value;
++}
+ 
+ 
+ status_t
+ arch_rtc_init(kernel_args *args, struct real_time_data *data)
+ {
++	addr_range& regs = args->arch_args.pl031_rtc;
++	if (regs.size == 0)
++		return B_OK;
++
++	// vm_init() has run, so areas can be created; this runs on the boot
++	// CPU only, before other threads exist.
++	void* base = NULL;
++	area_id area = vm_map_physical_memory(B_SYSTEM_TEAM, "pl031 rtc", &base,
++		B_ANY_KERNEL_ADDRESS, ROUNDUP(regs.size, B_PAGE_SIZE),
++		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, regs.start, false);
++	if (area < 0) {
++		dprintf("arch_rtc_init: mapping pl031 at %#" B_PRIx64 " failed: %s\n",
++			regs.start, strerror(area));
++		return B_OK;
++	}
++
++	sPL031 = (volatile uint8*)base;
++	if ((pl031_read(PL031_RTCCR) & 1) == 0)
++		pl031_write(PL031_RTCCR, 1);
++	dprintf("arch_rtc_init: pl031 rtc at %#" B_PRIx64 ", time %" B_PRIu32 "\n",
++		regs.start, pl031_read(PL031_RTCDR));
+ 	return B_OK;
+ }
+ 
+@@ -19,13 +69,18 @@ arch_rtc_init(kernel_args *args, struct real_time_data *data)
+ uint64
+ arch_rtc_get_hw_time(void)
+ {
+-	return 0;
++	if (sPL031 == NULL)
++		return 0;
++	return pl031_read(PL031_RTCDR);
+ }
+ 
+ 
+ void
+ arch_rtc_set_hw_time(uint64 seconds)
+ {
++	if (sPL031 == NULL)
++		return;
++	pl031_write(PL031_RTCLR, (uint32)seconds);
+ }
+ 
+ 
+diff --git a/src/system/kernel/fs/socket.cpp b/src/system/kernel/fs/socket.cpp
+index 7f88705e52..25f9a6b79c 100644
+--- a/src/system/kernel/fs/socket.cpp
++++ b/src/system/kernel/fs/socket.cpp
+@@ -394,6 +394,19 @@ create_socket_fd(net_socket* socket, int flags, bool kernel)
+ 		SO_NONBLOCK, &nonBlock, &nonBlockLen);
+ 	if (error != B_OK)
+ 		return error;
++	// SOCK_NONBLOCK has to reach the socket, not just the descriptor's open
++	// mode: the stack decides whether connect(), recv() and friends block,
++	// and it never looks at the open mode. Setting only O_NONBLOCK left a
++	// socket that F_GETFL reported non-blocking but that blocked anyway, so
++	// callers that trust it (curl) sat in recv() until the peer closed.
++	// fcntl(F_SETFL, O_NONBLOCK) goes through socket_set_flags(), which does
++	// the same.
++	if ((flags & SOCK_NONBLOCK) != 0 && !nonBlock) {
++		error = sStackInterface->ioctl(socket, B_SET_NONBLOCKING_IO, NULL, 0);
++		if (error != B_OK)
++			return error;
++	}
++
+ 	int oflags = 0;
+ 	if ((flags & SOCK_CLOEXEC) != 0)
+ 		oflags |= O_CLOEXEC;
+diff --git a/src/system/kernel/fs/vfs.cpp b/src/system/kernel/fs/vfs.cpp
+index 2fad5000e9..9688511b94 100644
+--- a/src/system/kernel/fs/vfs.cpp
++++ b/src/system/kernel/fs/vfs.cpp
+@@ -5047,6 +5047,10 @@ vfs_new_io_context(const io_context* parentContext, bool purgeCloseOnExec)
+ 		tableSize = DEFAULT_FD_TABLE_SIZE;
+ 
+ 	if (vfs_resize_fd_table(context, tableSize) != B_OK) {
++		// contextLocker holds the lock inside the context; release it before
++		// the context goes, or its destructor unlocks freed memory.
++		contextLocker.Unlock();
++		rw_lock_destroy(&context->lock);
+ 		free(context);
+ 		return NULL;
+ 	}
+diff --git a/src/system/kernel/vm/VMAnonymousCache.cpp b/src/system/kernel/vm/VMAnonymousCache.cpp
+index 0571e30b99..052d13748e 100644
+--- a/src/system/kernel/vm/VMAnonymousCache.cpp
++++ b/src/system/kernel/vm/VMAnonymousCache.cpp
+@@ -1232,6 +1232,21 @@ VMAnonymousCache::_SwapBlockGetAddress(off_t pageIndex)
+ }
+ 
+ 
++/*static*/ void
++VMAnonymousCache::_PrepareToFreeShadowedPage(vm_page* page)
++{
++	// A page shadowed by the consumer is discarded, so it need not be written
++	// back. It must leave the MODIFIED state while it is still in its cache:
++	// a MODIFIED page's queue is found through its cache, and
++	// vm_page_free_etc() refuses one (as VMCache::_FreePageRange() and
++	// VMCache::Delete() already handle).
++	if (page->State() == PAGE_STATE_MODIFIED) {
++		page->modified = false;
++		vm_page_set_state(page, PAGE_STATE_CACHED);
++	}
++}
++
++
+ void
+ VMAnonymousCache::_MergePagesSmallerConsumer(VMAnonymousCache* source)
+ {
+@@ -1255,6 +1270,7 @@ VMAnonymousCache::_MergePagesSmallerConsumer(VMAnonymousCache* source)
+ 			ASSERT_PRINT(sourcePage->WiredCount() == 0
+ 					&& sourcePage->mappings.IsEmpty(),
+ 				"sourcePage: %p, page: %p", sourcePage, page);
++			_PrepareToFreeShadowedPage(sourcePage);
+ 			source->RemovePage(sourcePage);
+ 			vm_page_free_etc(source, sourcePage, &reservation);
+ 		}
+@@ -1307,6 +1323,7 @@ VMAnonymousCache::_MergeSwapPages(VMAnonymousCache* source)
+ 					if (page != NULL) {
+ 						DEBUG_PAGE_ACCESS_START(page);
+ 						ASSERT_PRINT(!page->busy, "page: %p", page);
++						_PrepareToFreeShadowedPage(page);
+ 						source->RemovePage(page);
+ 						vm_page_free(source, page);
+ 					}
+diff --git a/src/system/kernel/vm/VMAnonymousCache.h b/src/system/kernel/vm/VMAnonymousCache.h
+index c4b8e53b96..1ed7b01adf 100644
+--- a/src/system/kernel/vm/VMAnonymousCache.h
++++ b/src/system/kernel/vm/VMAnonymousCache.h
+@@ -93,6 +93,7 @@ private:
+ 			void				_SwapBlockFree(off_t pageIndex, uint32 count);
+ 			swap_addr_t			_SwapBlockGetAddress(off_t pageIndex);
+ 
++	static	void				_PrepareToFreeShadowedPage(vm_page* page);
+ 			void				_MergePagesSmallerConsumer(
+ 									VMAnonymousCache* source);
+ 			void				_MergeSwapPages(VMAnonymousCache* source);
+diff --git a/src/system/kernel/vm/vm.cpp b/src/system/kernel/vm/vm.cpp
+index b9bfb0c44a..bb06d3d844 100644
+--- a/src/system/kernel/vm/vm.cpp
++++ b/src/system/kernel/vm/vm.cpp
+@@ -5194,8 +5194,19 @@ lock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
+ 				cacheChainLocker.Unlock();
+ 				range->~VMAreaWiredRange();
+ 				free_etc(range, mallocFlags);
+-			} else
++			} else {
++				// We wired the range covering the whole of this area's portion
++				// of the request, but only got as far as nextAddress before
++				// failing. The unlock_memory_etc() call below reverts exactly
++				// [lockBaseAddress, nextAddress), so it looks for a range of
++				// size (nextAddress - areaStart); leaving the recorded size at
++				// (areaEnd - areaStart) makes that lookup find nothing and
++				// panic with "no such range". Shrink it to what is actually
++				// wired -- the pages in [areaStart, nextAddress) are the only
++				// ones whose wired count we incremented.
++				range->size = nextAddress - areaStart;
+ 				cacheChainLocker.Unlock();
++			}
+ 
+ 			break;
+ 		}
+diff --git a/src/system/libroot/os/arch/arm64/byteorder.S b/src/system/libroot/os/arch/arm64/byteorder.S
+index dc5ad70a94..77d0aa13c6 100644
+--- a/src/system/libroot/os/arch/arm64/byteorder.S
++++ b/src/system/libroot/os/arch/arm64/byteorder.S
+@@ -10,17 +10,17 @@
+ 
+ /* float __swap_float(float value) */
+ FUNCTION(__swap_float):
+-		fmov s0, w0	// Bitcopy float to general register
++		fmov w0, s0	// Bitcopy float to general register
+ 		rev w0, w0	// GCC8.3 does this for __builtin_bswap32
+-		fmov w0, s0	// and back
++		fmov s0, w0	// and back
+ 		ret
+ FUNCTION_END(__swap_float)
+ 
+ 
+ /* double __swap_double(double value) */
+ FUNCTION(__swap_double):
+-		fmov d0, x0	// Bitcopy double to general register
++		fmov x0, d0	// Bitcopy double to general register
+ 		rev x0, x0	// GCC8.3 does this for __builtin_bswap64
+-		fmov x0, d0	// and back
++		fmov d0, x0	// and back
+ 		ret
+ FUNCTION_END(__swap_double)
+diff --git a/src/system/runtime_loader/arch/arm64/Jamfile b/src/system/runtime_loader/arch/arm64/Jamfile
+index 686c19f095..0746f147df 100644
+--- a/src/system/runtime_loader/arch/arm64/Jamfile
++++ b/src/system/runtime_loader/arch/arm64/Jamfile
+@@ -14,6 +14,7 @@ for architectureObject in [ MultiArchSubDirSetup arm64 ] {
+ 
+ 		StaticLibrary <$(architecture)>libruntime_loader_$(TARGET_ARCH).a :
+ 			arch_relocate.cpp
++			arch_tlsdesc.S
+ 			:
+ 			<src!system!libroot!os!arch!$(TARGET_ARCH)!$(architecture)>thread.o
+ 			<$(architecture)>posix_string_arch_$(TARGET_ARCH).o
+diff --git a/src/system/runtime_loader/arch/arm64/arch_relocate.cpp b/src/system/runtime_loader/arch/arm64/arch_relocate.cpp
+index 24fd7bbd84..ba3a9f50df 100644
+--- a/src/system/runtime_loader/arch/arm64/arch_relocate.cpp
++++ b/src/system/runtime_loader/arch/arm64/arch_relocate.cpp
+@@ -8,6 +8,7 @@
+ #include <stdlib.h>
+ 
+ #include "arch_elf.h"
++#include "elf_tls.h"
+ #include "runtime_loader_private.h"
+ 
+ #include <runtime_loader.h>
+@@ -21,9 +22,34 @@
+ #endif
+ 
+ 
++/*	The argument half of a TLS descriptor.
++
++	A descriptor is two words and the second one is ours to define, so it
++	points at this: the module whose TLS block holds the variable and the
++	offset within that block. Haiku resolves those lazily per thread, which is
++	why the pair has to survive until the first access rather than being
++	folded into an address here.
++*/
++struct tlsdesc_arg {
++	unsigned	module;
++	addr_t		offset;
++};
++
++
++extern "C" void __haiku_tlsdesc_resolve();
++
++
++extern "C" void*
++__haiku_tlsdesc_lookup(struct tlsdesc_arg* arg)
++{
++	return get_tls_address(arg->module, arg->offset);
++}
++
++
+ static status_t
+ relocate_rela(image_t* rootImage, image_t* image, Elf64_Rela* rel,
+-	size_t relLength, SymbolLookupCache* cache)
++	size_t relLength, SymbolLookupCache* cache, tlsdesc_arg* tlsdescArgs,
++	size_t* tlsdescArgIndex)
+ {
+ 	for (size_t i = 0; i < relLength / sizeof(Elf64_Rela); i++) {
+ 		int type = ELF64_R_TYPE(rel[i].r_info);
+@@ -69,6 +95,23 @@ relocate_rela(image_t* rootImage, image_t* image, Elf64_Rela* rel,
+ 			case R_AARCH64_TLS_DTPREL64:
+ 				relocValue = symAddr;
+ 				break;
++			case R_AARCH64_TLSDESC:
++			{
++				// Two words rather than one, so this writes them itself and
++				// skips the store below. clang uses this form for the general
++				// and local dynamic models on AArch64 and offers no way to ask
++				// for the older __tls_get_addr sequence, so without it nothing
++				// built with clang that has a thread_local can be loaded.
++				struct tlsdesc_arg* arg = &tlsdescArgs[(*tlsdescArgIndex)++];
++				arg->module = symbolImage == NULL
++					? image->dso_tls_id : symbolImage->dso_tls_id;
++				arg->offset = symAddr + rel[i].r_addend;
++
++				((Elf64_Addr*)relocAddr)[0]
++					= (Elf64_Addr)&__haiku_tlsdesc_resolve;
++				((Elf64_Addr*)relocAddr)[1] = (Elf64_Addr)arg;
++				continue;
++			}
+ 			default:
+ 				TRACE(("unhandled relocation type %d\n", type));
+ 				return B_BAD_DATA;
+@@ -81,18 +124,47 @@ relocate_rela(image_t* rootImage, image_t* image, Elf64_Rela* rel,
+ }
+ 
+ 
++static size_t
++count_tlsdesc_relocations(Elf64_Rela* rel, size_t relLength)
++{
++	size_t count = 0;
++	for (size_t i = 0; i < relLength / sizeof(Elf64_Rela); i++) {
++		if (ELF64_R_TYPE(rel[i].r_info) == R_AARCH64_TLSDESC)
++			count++;
++	}
++	return count;
++}
++
++
+ status_t
+ arch_relocate_image(image_t *rootImage, image_t *image,
+ 	SymbolLookupCache* cache)
+ {
+ 	status_t status;
++	size_t tlsdescCount = 0;
++	if (image->rela != NULL)
++		tlsdescCount += count_tlsdesc_relocations(image->rela,
++			image->rela_len);
++	if (image->pltrel != NULL)
++		tlsdescCount += count_tlsdesc_relocations((Elf64_Rela*)image->pltrel,
++			image->pltrel_len);
++	if (tlsdescCount != 0) {
++		if (tlsdescCount > SIZE_MAX / sizeof(tlsdesc_arg))
++			return B_NO_MEMORY;
++		image->arch_relocation_data = malloc(tlsdescCount
++			* sizeof(tlsdesc_arg));
++		if (image->arch_relocation_data == NULL)
++			return B_NO_MEMORY;
++	}
++	tlsdesc_arg* tlsdescArgs = (tlsdesc_arg*)image->arch_relocation_data;
++	size_t tlsdescArgIndex = 0;
+ 
+ 	// No REL on arm64.
+ 
+ 	// Perform RELA relocations.
+ 	if (image->rela) {
+ 		status = relocate_rela(rootImage, image, image->rela, image->rela_len,
+-			cache);
++			cache, tlsdescArgs, &tlsdescArgIndex);
+ 		if (status != B_OK)
+ 			return status;
+ 	}
+@@ -100,7 +172,7 @@ arch_relocate_image(image_t *rootImage, image_t *image,
+ 	// PLT relocations (they are RELA on arm64).
+ 	if (image->pltrel) {
+ 		status = relocate_rela(rootImage, image, (Elf64_Rela*)image->pltrel,
+-			image->pltrel_len, cache);
++			image->pltrel_len, cache, tlsdescArgs, &tlsdescArgIndex);
+ 		if (status != B_OK)
+ 			return status;
+ 	}
+diff --git a/src/system/runtime_loader/arch/arm64/arch_tlsdesc.S b/src/system/runtime_loader/arch/arm64/arch_tlsdesc.S
+new file mode 100644
+index 0000000000..0779afbdaa
+--- /dev/null
++++ b/src/system/runtime_loader/arch/arm64/arch_tlsdesc.S
+@@ -0,0 +1,114 @@
++/*
++ * Copyright 2026, Haiku, Inc. All Rights Reserved.
++ * Distributed under the terms of the MIT License.
++ */
++
++/*	TLS descriptor resolver.
++
++	clang emits TLSDESC relocations for the general and local dynamic TLS
++	models on AArch64; it has no option to fall back to the older
++	__tls_get_addr sequence, which is what GCC emits and what this loader
++	handled until now. The access sequence the compiler generates is
++
++		adrp	x0, :tlsdesc:var
++		ldr	x1, [x0, #:tlsdesc_lo12:var]
++		add	x0, x0, :tlsdesc_lo12:var
++		blr	x1
++		mrs	x1, tpidr_el0
++		add	x0, x1, x0
++
++	so the descriptor is two words, the loader fills in [0] with the address
++	of this function and [1] with an argument for it, and this function
++	returns in x0 the offset of the variable from the thread pointer.
++
++	Haiku allocates a thread's TLS blocks lazily, so the answer is not known
++	until the first access and this has to call into C. The calling
++	convention here is not the ordinary one: the resolver must preserve every
++	general-purpose and SIMD register it modifies except x0, x1 and x30. The C
++	function it calls preserves x19-x29 and the low 64 bits of q8-q15, but may
++	modify the upper halves of q8-q15, so the resolver saves and restores all
++	of q8-q15 itself as well as the caller-saved registers.
++
++	tpidr_el0 on Haiku addresses the TLS slot array rather than an ELF thread
++	pointer, but that does not matter: the caller computes tpidr_el0 + result,
++	so returning address - tpidr_el0 lands on the variable whatever the
++	register happens to point at.
++*/
++
++#define FUNCTION(x) .global x; .type x,%function; x
++
++.text
++
++FUNCTION(__haiku_tlsdesc_resolve):
++	// Link register and frame pointer.
++	stp		x29, x30, [sp, #-16]!
++	mov		x29, sp
++
++	// Caller-saved general purpose registers, x1 through x18.
++	stp		x1, x2, [sp, #-16]!
++	stp		x3, x4, [sp, #-16]!
++	stp		x5, x6, [sp, #-16]!
++	stp		x7, x8, [sp, #-16]!
++	stp		x9, x10, [sp, #-16]!
++	stp		x11, x12, [sp, #-16]!
++	stp		x13, x14, [sp, #-16]!
++	stp		x15, x16, [sp, #-16]!
++	stp		x17, x18, [sp, #-16]!
++
++	// Preserve the SIMD registers. Ordinary C callees only preserve the low
++	// 64 bits of q8-q15; the TLSDESC resolver contract requires both halves.
++	stp		q0, q1, [sp, #-32]!
++	stp		q2, q3, [sp, #-32]!
++	stp		q4, q5, [sp, #-32]!
++	stp		q6, q7, [sp, #-32]!
++	stp		q8, q9, [sp, #-32]!
++	stp		q10, q11, [sp, #-32]!
++	stp		q12, q13, [sp, #-32]!
++	stp		q14, q15, [sp, #-32]!
++	stp		q16, q17, [sp, #-32]!
++	stp		q18, q19, [sp, #-32]!
++	stp		q20, q21, [sp, #-32]!
++	stp		q22, q23, [sp, #-32]!
++	stp		q24, q25, [sp, #-32]!
++	stp		q26, q27, [sp, #-32]!
++	stp		q28, q29, [sp, #-32]!
++	stp		q30, q31, [sp, #-32]!
++
++	// x0 still holds the descriptor; the argument the loader stored is the
++	// second word.
++	ldr		x0, [x0, #8]
++	bl		__haiku_tlsdesc_lookup
++
++	// Hand back an offset from the thread pointer rather than an address.
++	mrs		x1, tpidr_el0
++	sub		x0, x0, x1
++
++	ldp		q30, q31, [sp], #32
++	ldp		q28, q29, [sp], #32
++	ldp		q26, q27, [sp], #32
++	ldp		q24, q25, [sp], #32
++	ldp		q22, q23, [sp], #32
++	ldp		q20, q21, [sp], #32
++	ldp		q18, q19, [sp], #32
++	ldp		q16, q17, [sp], #32
++	ldp		q14, q15, [sp], #32
++	ldp		q12, q13, [sp], #32
++	ldp		q10, q11, [sp], #32
++	ldp		q8, q9, [sp], #32
++	ldp		q6, q7, [sp], #32
++	ldp		q4, q5, [sp], #32
++	ldp		q2, q3, [sp], #32
++	ldp		q0, q1, [sp], #32
++
++	ldp		x17, x18, [sp], #16
++	ldp		x15, x16, [sp], #16
++	ldp		x13, x14, [sp], #16
++	ldp		x11, x12, [sp], #16
++	ldp		x9, x10, [sp], #16
++	ldp		x7, x8, [sp], #16
++	ldp		x5, x6, [sp], #16
++	ldp		x3, x4, [sp], #16
++	ldp		x1, x2, [sp], #16
++
++	ldp		x29, x30, [sp], #16
++	ret
+diff --git a/src/system/runtime_loader/elf_haiku_version.cpp b/src/system/runtime_loader/elf_haiku_version.cpp
+index 627f0b129a..76b2dff64d 100644
+--- a/src/system/runtime_loader/elf_haiku_version.cpp
++++ b/src/system/runtime_loader/elf_haiku_version.cpp
+@@ -247,8 +247,26 @@ analyze_image_haiku_version_and_abi(int fd, image_t* image, elf_ehdr& eheader,
+ 			FATAL("%s: Failed to get gcc version.\n", image->path);
+ 				// not really fatal, actually
+ 
++#ifdef __i386__
+ 			// assume ancient BeOS
+ 			image->abi = B_HAIKU_ABI_GCC_2_ANCIENT;
++#else
++			// gcc 2 only ever targeted 32 bit x86, so on any other
++			// architecture the image cannot be a gcc 2 one and guessing that
++			// it is does real damage. It is not only a version number:
++			// load_container() reads the major ABI back and, seeing gcc 2,
++			// points the library search at the x86_gcc2 subdirectory of every
++			// system library directory -- which does not exist here -- and
++			// picks the dependencies-only symbol resolution strategy. The
++			// result is that the image fails to load at all, reporting each
++			// of its libraries as missing.
++			//
++			// Reaching this point does not mean the image is old. It also
++			// happens for an ordinary modern binary whose .comment section
++			// has been stripped, because that section is all
++			// analyze_object_gcc_version() has to go on.
++			image->abi = B_HAIKU_ABI_GCC_4;
++#endif
+ 		}
+ 	}
+ 
+diff --git a/src/system/runtime_loader/elf_load_image.cpp b/src/system/runtime_loader/elf_load_image.cpp
+index 48d587d345..f144372da7 100644
+--- a/src/system/runtime_loader/elf_load_image.cpp
++++ b/src/system/runtime_loader/elf_load_image.cpp
+@@ -640,7 +640,10 @@ load_image(char const* name, image_type type, const char* rpath, const char* run
+ 
+ 	// If sSearchPathSubDir is unset (meaning, this is the first image we're
+ 	// loading) we init the search path subdir if the compiler version doesn't
+-	// match ours.
++	// match ours. Both subdirectories below hold x86 libraries, so this only
++	// means anything on x86; elsewhere a hit would send the loader looking
++	// for every library in a directory that cannot exist.
++#if defined(__i386__) || defined(__x86_64__)
+ 	if (sSearchPathSubDir == NULL) {
+ 		#if __GNUC__ == 2 || (defined(_COMPAT_MODE) && !defined(__x86_64__))
+ 			if ((image->abi & B_HAIKU_ABI_MAJOR) == B_HAIKU_ABI_GCC_4)
+@@ -651,6 +654,7 @@ load_image(char const* name, image_type type, const char* rpath, const char* run
+ 				sSearchPathSubDir = "x86_gcc2";
+ 		#endif
+ 	}
++#endif
+ 
+ 	// init gcc version dependent image flags
+ 	// symbol resolution strategy
+diff --git a/src/system/runtime_loader/images.cpp b/src/system/runtime_loader/images.cpp
+index 2097cf420f..09244d69f9 100644
+--- a/src/system/runtime_loader/images.cpp
++++ b/src/system/runtime_loader/images.cpp
+@@ -237,6 +237,7 @@ delete_image_struct(image_t* image)
+ #endif
+ 	free(image->needed);
+ 	free(image->versions);
++	free(image->arch_relocation_data);
+ 
+ 	while (RuntimeLoaderSymbolPatcher* patcher
+ 			= image->defined_symbol_patchers) {
+diff --git a/src/tools/anyboot/anyboot.cpp b/src/tools/anyboot/anyboot.cpp
+index bfc88133a6..0b50ee3e61 100644
+--- a/src/tools/anyboot/anyboot.cpp
++++ b/src/tools/anyboot/anyboot.cpp
+@@ -276,6 +276,15 @@ main(int argc, char *argv[])
+ 	if (biosFileHandle >= 0) {
+ 		result = copyLoop(biosFileHandle, outputFileHandle, 0);
+ 		checkError(result != 0, "failed to copy BIOS bootloader to output");
++	} else {
++		// No BIOS boot code was supplied (EFI-only targets such as arm64), so
++		// nothing has written the MBR boot signature. Without it firmware and
++		// boot loaders reject the partition table below as absent, and the
++		// image looks like a plain ISO with no partitions at all.
++		uint8_t signature[2] = { 0x55, 0xaa };
++		ssize_t written = pwrite(outputFileHandle, signature, 2,
++			kBlockSize - 2);
++		checkError(written != 2, "failed to write MBR boot signature");
+ 	}
+ 
+ 	// Haiku Image Partition

@@ -1,0 +1,4 @@
+# RenkuMobileOS: Bluetooth (apple_bt), used by the bt_a2dp audio output
+job x-vnd.Haiku-bluetooth_server {
+	launch /boot/system/servers/bluetooth_server
+}

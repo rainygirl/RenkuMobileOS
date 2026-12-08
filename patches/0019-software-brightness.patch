@@ -1,0 +1,116 @@
+RenkuMobileOS: screen brightness without a display brightness control,
+applied on the copy from the back buffer to the screen.
+
+--- a/src/servers/app/drawing/HWInterface.h
++++ b/src/servers/app/drawing/HWInterface.h
+@@ -239,6 +239,9 @@
+ 			bool				fCursorVisible;
+ 			bool				fCursorWanted;
+ 			bool				fPointerShown;
++			// RenkuMobileOS: brightness done on the copy to the screen, for
++			// displays without a brightness control (256: full)
++			uint32				fSoftwareBrightness;
+ 			bool				fCursorObscured;
+ 			bool				fHardwareCursorEnabled;
+ 			BPoint				fCursorLocation;
+--- a/src/servers/app/drawing/HWInterface.cpp
++++ b/src/servers/app/drawing/HWInterface.cpp
+@@ -50,6 +50,7 @@
+ 	fCursorVisible(false),
+ 	fCursorWanted(false),
+ 	fPointerShown(true),
++	fSoftwareBrightness(256),
+ 	fCursorObscured(false),
+ 	fHardwareCursorEnabled(false),
+ 	fCursorLocation(0, 0),
+@@ -688,8 +689,19 @@
+ 				dst += y * dstBPR + x * 4;
+ 				// copy
+ 				for (; y <= bottom; y++) {
+-					// bytes is guaranteed to be multiple of 4
+-					memcpy(dst, src, bytes);
++					if (fSoftwareBrightness >= 256) {
++						// bytes is guaranteed to be multiple of 4
++						memcpy(dst, src, bytes);
++					} else {
++						const uint8* in = src;
++						uint8* out = dst;
++						for (int32 i = 0; i < bytes; i += 4) {
++							out[i] = in[i] * fSoftwareBrightness >> 8;
++							out[i + 1] = in[i + 1] * fSoftwareBrightness >> 8;
++							out[i + 2] = in[i + 2] * fSoftwareBrightness >> 8;
++							out[i + 3] = in[i + 3];
++						}
++					}
+ 					dst += dstBPR;
+ 					src += srcBPR;
+ 				}
+@@ -700,6 +712,8 @@
+ 		case B_RGB30:
+ 		{
+ 			dst += y * dstBPR + x * 4;
++			// 8 to 10 bits per channel, at the software brightness
++			uint32 scale = fSoftwareBrightness;
+ 			for (; y <= bottom; y++) {
+ 				uint32* srcHandle = (uint32*)dst;
+ 				uint32* dstHandle = (uint32*)src;
+@@ -707,9 +721,9 @@
+ 					uint32 r = (*dstHandle) & 0xff;
+ 					uint32 g = (*dstHandle >> 8) & 0xff;
+ 					uint32 b = (*dstHandle >> 16) & 0xff;
+-					*srcHandle = ((r * 1023) / 255)
+-						| (((g * 1023) / 255) << 10)
+-						| (((b * 1023) / 255) << 20);
++					*srcHandle = ((r * 1023 * scale) / (255 * 256))
++						| (((g * 1023 * scale) / (255 * 256)) << 10)
++						| (((b * 1023 * scale) / (255 * 256)) << 20);
+ 				}
+ 
+ 				src += srcBPR;
+--- a/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
++++ b/src/servers/app/drawing/interface/local/AccelerantHWInterface.cpp
+@@ -1041,12 +1041,25 @@
+ status_t
+ AccelerantHWInterface::SetBrightness(float brightness)
+ {
+-	AutoReadLocker _(this);
++	if (fAccSetBrightness) {
++		AutoReadLocker _(this);
++		return fAccSetBrightness(brightness);
++	}
+ 
+-	if (!fAccSetBrightness)
++	// RenkuMobileOS: no brightness control in the display (the iPhone X
++	// OLED's goes through a display driver there is none of): darken the
++	// picture on its way to the screen instead, which on an OLED also
++	// lowers the power. Never all black, a screen nobody could see.
++	if (!IsDoubleBuffered())
+ 		return B_UNSUPPORTED;
+-
+-	return fAccSetBrightness(brightness);
++	AutoWriteLocker _(this);
++	if (brightness < 0.1f)
++		brightness = 0.1f;
++	else if (brightness > 1.0f)
++		brightness = 1.0f;
++	fSoftwareBrightness = (uint32)(brightness * 256 + 0.5f);
++	CopyBackToFront(fBackBuffer->Bounds());
++	return B_OK;
+ }
+ 
+ 
+@@ -1055,8 +1068,12 @@
+ {
+ 	AutoReadLocker _(this);
+ 
+-	if (!fAccGetBrightness)
+-		return B_UNSUPPORTED;
++	if (!fAccGetBrightness) {
++		if (!IsDoubleBuffered())
++			return B_UNSUPPORTED;
++		*brightness = fSoftwareBrightness / 256.0f;
++		return B_OK;
++	}
+ 
+ 	return fAccGetBrightness(brightness);
+ }

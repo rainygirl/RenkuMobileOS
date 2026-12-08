@@ -1,0 +1,14 @@
+RenkuMobileOS: the desktop is black, not Haiku blue, so nothing blue shows
+between the boot logo and the launcher (which draws the wallpaper).
+
+--- a/src/servers/app/Workspace.cpp
++++ b/src/servers/app/Workspace.cpp
+@@ -20,7 +20,7 @@
+ #include "Window.h"
+ 
+ 
+-static rgb_color kDefaultColor = (rgb_color){ 51, 102, 152, 255 };
++static rgb_color kDefaultColor = (rgb_color){ 0, 0, 0, 255 };
+ 
+ 
+ Workspace::Private::Private()

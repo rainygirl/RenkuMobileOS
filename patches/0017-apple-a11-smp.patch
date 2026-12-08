@@ -1,0 +1,260 @@
+RenkuMobileOS: start the A11 cores other than the boot core, as iOS does
+(AppleT8015PMGR): reset vector in IORVBAR, then the core bit to
+PMGR + 0xd4004 and + 0xd4008. The loader does it before entering the
+kernel and tells the kernel only of the cores that came up.
+
+--- a/src/system/boot/platform/efi/arch/arm64/arch_smp.cpp
++++ b/src/system/boot/platform/efi/arch/arm64/arch_smp.cpp
+@@ -55,13 +55,188 @@
+ enum class CpuEnableMethod {
+ 	Unknown,
+ 	Psci,
+-	SpinTable
++	SpinTable,
++	AppleStart
+ };
+ 
+ 
+ static CpuEnableMethod sCpuEnableMethod = CpuEnableMethod::Unknown;
+ 
+ 
++//	#pragma mark - Apple A11
++
++
++/*	RenkuMobileOS: starting the A11's other cores, as iOS does it (its
++	AppleT8015PMGR): the core's reset vector, IORVBAR in the core's
++	implementation registers (ADT cpu-impl-reg, 0x2_0805_0000 + n * 0x10_0000,
++	address in bits 35:11, bit 0 locks it; iBoot leaves it unlocked under
++	PongoOS), then the core's bit (ADT cpu-id) written to PMGR + 0xd4004 and
++	PMGR + 0xd4008 (PMGR at 0x2_3200_0000). The core starts at EL1, MMU and
++	caches off, at the reset vector: apple_secondary_reset below says it is
++	alive and waits for the loader's go before taking the generic secondary
++	path (arm64_secondary_startup()).
++*/
++
++static const addr_t kAppleIORVBAR = 0x208050000;
++static const addr_t kAppleCoreStride = 0x100000;
++static const addr_t kApplePMGRCoreStart = 0x2320d4004;
++
++static const uint64 kAppleRVBARAddressMask = 0xffffff800ULL;
++
++extern "C" char ImageBase[];
++extern "C" char _end[];
++extern "C" void apple_secondary_reset();
++extern "C" volatile uint64 apple_secondary_alive[8];
++extern "C" volatile uint64 apple_secondary_go[8];
++
++asm(
++	".pushsection .text\n"
++	".balign 4096\n"
++	".globl apple_secondary_reset\n"
++	"apple_secondary_reset:\n"
++	"	mrs		x0, mpidr_el1\n"
++	"	and		x0, x0, #0x7\n"			// the core's cpu-id
++	"	adrp	x1, apple_secondary_alive\n"
++	"	add		x1, x1, :lo12:apple_secondary_alive\n"
++	"	mov		x2, #1\n"
++	"	str		x2, [x1, x0, lsl #3]\n"
++	"	dsb		sy\n"
++	"	sev\n"
++	"	adrp	x3, apple_secondary_go\n"
++	"	add		x3, x3, :lo12:apple_secondary_go\n"
++	"1:	wfe\n"
++	"	ldr		x2, [x3, x0, lsl #3]\n"
++	"	cbz		x2, 1b\n"
++	"	b		_Z23arm64_secondary_startupv\n"	// C++ name
++	".popsection\n"
++	".pushsection .data\n"
++	".balign 64\n"
++	".globl apple_secondary_alive\n"
++	"apple_secondary_alive:	.fill 8, 8, 0\n"
++	".balign 64\n"
++	".globl apple_secondary_go\n"
++	"apple_secondary_go:	.fill 8, 8, 0\n"
++	".balign 64\n"
++	".popsection\n"
++);
++
++
++static bool apple_t8015(const void* fdt);
++
++
++/*!	The pages of the registers apple_start_cpu() writes, for the loader's
++	map; none unless the cores are started that way.
++*/
++int32
++arm64_apple_smp_registers(addr_t* pages, int32 count)
++{
++	if (sCpuEnableMethod != CpuEnableMethod::AppleStart)
++		return 0;
++	int32 found = 0;
++	for (uint32 i = 0; i < sCpuCount && found < count - 1; i++) {
++		pages[found++] = ROUNDDOWN(kAppleIORVBAR
++			+ (sCpus[i].mpidr & 0x7) * kAppleCoreStride, B_PAGE_SIZE);
++	}
++	pages[found++] = ROUNDDOWN(kApplePMGRCoreStart, B_PAGE_SIZE);
++	return found;
++}
++
++
++static bool
++apple_t8015(const void* fdt)
++{
++	return fdt_node_check_compatible(fdt, 0, "apple,t8015") == 0;
++}
++
++
++/*!	Writes back and drops the cached copies of [start, end): a core with
++	its MMU off reads memory, not the other cores' caches.
++*/
++static void
++apple_flush_range(addr_t start, addr_t end)
++{
++	uint64 ctr = READ_SPECIALREG(CTR_EL0);
++	addr_t line = 4 << ((ctr >> 16) & 0xf);
++	for (addr_t address = start & ~(line - 1); address < end; address += line)
++		asm volatile("dc civac, %0" : : "r" (address) : "memory");
++	asm volatile("dsb sy" : : : "memory");
++}
++
++
++static bigtime_t
++apple_counter_us()
++{
++	uint64 count = READ_SPECIALREG(CNTPCT_EL0);
++	uint64 frequency = READ_SPECIALREG(CNTFRQ_EL0);
++	return count / (frequency / 1000000);
++}
++
++
++/*!	Starts \a cpu at apple_secondary_reset() and lets it on into the
++	kernel once it is running; false if it did not come up.
++*/
++static bool
++apple_start_cpu(platform_cpu_info* cpu)
++{
++	uint32 core = cpu->mpidr & 0x7;
++	static bool sFlushed = false;
++	if (!sFlushed) {
++		// the loader, its data (sCpus, sSecondaryStacks, the kernel entry)
++		// and the stacks, as the cores will first read them
++		apple_flush_range((addr_t)ImageBase, (addr_t)_end);
++		for (uint32 i = 1; i < sCpuCount; i++) {
++			if (sSecondaryStacks[i] != 0) {
++				apple_flush_range(sSecondaryStacks[i]
++					- gKernelArgs.cpu_kstack[i].size, sSecondaryStacks[i]);
++			}
++		}
++		sFlushed = true;
++	}
++
++	volatile uint64* rvbar
++		= (volatile uint64*)(kAppleIORVBAR + core * kAppleCoreStride);
++	uint64 reset = (uint64)apple_secondary_reset;
++	if ((*rvbar & 1) != 0 && (*rvbar & kAppleRVBARAddressMask) != reset) {
++		dprintf("smp: cpu %" B_PRIu32 ": reset vector locked at %#"
++			B_PRIx64 "\n", core, *rvbar & kAppleRVBARAddressMask);
++		return false;
++	}
++	*rvbar = reset & kAppleRVBARAddressMask;
++	asm volatile("dsb sy" : : : "memory");
++	if ((*rvbar & kAppleRVBARAddressMask) != reset) {
++		dprintf("smp: cpu %" B_PRIu32 ": reset vector not taken\n", core);
++		return false;
++	}
++
++	volatile uint32* start = (volatile uint32*)kApplePMGRCoreStart;
++	start[0] = 1u << core;
++	start[1] = 1u << core;
++	asm volatile("dsb sy" : : : "memory");
++
++	bigtime_t timeout = apple_counter_us() + 100000;
++	while (true) {
++		apple_flush_range((addr_t)&apple_secondary_alive[core],
++			(addr_t)&apple_secondary_alive[core] + 8);
++		if (apple_secondary_alive[core] != 0)
++			break;
++		if (apple_counter_us() > timeout) {
++			dprintf("smp: cpu %" B_PRIu32 " did not start\n", core);
++			return false;
++		}
++	}
++
++
++
++	apple_secondary_go[core] = 1;
++	apple_flush_range((addr_t)&apple_secondary_go[core],
++		(addr_t)&apple_secondary_go[core] + 8);
++	asm volatile("sev");
++
++	dprintf("smp: cpu %" B_PRIu32 " started\n", core);
++	return true;
++}
++
++
+ void
+ arch_smp_register_cpu(platform_cpu_info** cpu)
+ {
+@@ -187,6 +362,14 @@
+ 			*((uint64*)cpu->releaseAddr) = (uint64)arm64_secondary_startup;
+ 			asm("sev");
+ 			break;
++		case CpuEnableMethod::AppleStart:
++			if (!apple_start_cpu(cpu)) {
++				// the kernel waits for every CPU it is told of: tell it of
++				// the ones that came up (they are started in order)
++				gKernelArgs.num_cpus = i;
++				return;
++			}
++			break;
+ 		default:
+ 			// Unreachable, we set sCpuCount to 0 already
+ 			break;
+@@ -249,10 +432,14 @@
+ 			? fdt64_to_cpu(*releaseAddr) : 0;
+ 		if (info->releaseAddr == 0 && sCpuCount > 1) {
+ 			// RenkuMobileOS: Apple device trees leave the spin table
+-			// address for whatever starts the secondary cores to fill in
+-			// (m1n1 does). Without one the core cannot be started; counting
+-			// it would make the kernel wait for it forever.
+-			sCpuCount--;
++			// address for whatever starts the secondary cores to fill in.
++			// On the A11 the loader starts them itself (apple_start_cpu());
++			// elsewhere the core cannot be started, and counting it would
++			// make the kernel wait for it forever.
++			if (apple_t8015(fdt))
++				sCpuEnableMethod = CpuEnableMethod::AppleStart;
++			else
++				sCpuCount--;
+ 		}
+ 	} else if (strcmp(enableMethod, "psci") == 0) {
+ 		sCpuEnableMethod = CpuEnableMethod::Psci;
+--- a/src/system/boot/platform/efi/arch/arm64/arch_mmu.cpp
++++ b/src/system/boot/platform/efi/arch/arm64/arch_mmu.cpp
+@@ -56,6 +56,9 @@
+ #endif
+ 
+ static uint64_t* sTTBR0 = NULL;
++
++// arch_smp.cpp
++int32 arm64_apple_smp_registers(addr_t* pages, int32 count);
+ static uint64_t* sTTBR1 = NULL;
+ static uint64_t* sNextPageTable = NULL;
+ 
+@@ -418,6 +421,16 @@
+ 		gKernelArgs.arch_args.uart.regs.start = base;
+ 	}
+ 
++	// RenkuMobileOS: the A11 core start registers, which arch_smp.cpp writes
++	// after this map is in use (each core's reset vector, the PMGR start)
++	addr_t appleRegisters[8];
++	int32 appleCount = arm64_apple_smp_registers(appleRegisters, 8);
++	for (int32 i = 0; i < appleCount; i++) {
++		map_range(appleRegisters[i], appleRegisters[i], B_PAGE_SIZE,
++			ARMv8TranslationTableDescriptor::DefaultPeripheralAttribute
++			| currentMair.MaskOf(MAIR_DEVICE_nGnRnE));
++	}
++
+ 	sort_address_ranges(gKernelArgs.virtual_allocated_range,
+ 		gKernelArgs.num_virtual_allocated_ranges);
+ 

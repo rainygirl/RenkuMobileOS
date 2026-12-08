@@ -1,0 +1,8 @@
+SubDir HAIKU_TOP src add-ons input_server filters renku_gestures ;
+
+# RenkuMobileOS: system touch gestures (an input_server filter)
+
+Addon <filter>renku_gestures :
+	RenkuGestures.cpp
+	: be input_server [ TargetLibsupc++ ]
+;

@@ -1,0 +1,37 @@
+RenkuMobileOS: the A11 cluster clock control as a built-in cpufreq module
+(arch_cpufreq_apple.cpp).
+
+--- a/src/system/kernel/arch/arm64/Jamfile
++++ b/src/system/kernel/arch/arm64/Jamfile
+@@ -28,6 +28,7 @@
+ 	arch_int_gicv3.cpp
+ 	arch_int_apple_aic.cpp
+ 	arch_rtc_apple_pmu.cpp
++	arch_cpufreq_apple.cpp
+ 	soc.cpp
+ 	acpi_irq_routing_table.cpp
+ 
+--- a/src/system/kernel/module.cpp
++++ b/src/system/kernel/module.cpp
+@@ -58,6 +58,11 @@
+ // file systems
+ extern module_info gRootFileSystem;
+ extern module_info gDeviceFileSystem;
++
++#ifdef __aarch64__
++// RenkuMobileOS: Apple A11 cluster clocks (arch_cpufreq_apple.cpp)
++extern module_info gAppleDVFSModule;
++#endif
+ 
+ static module_info* sBuiltInModules[] = {
+ 	&gDeviceManagerModule,
+@@ -67,6 +72,9 @@
+ 
+ 	&gRootFileSystem,
+ 	&gDeviceFileSystem,
++#ifdef __aarch64__
++	&gAppleDVFSModule,
++#endif
+ 	NULL
+ };
+ 

@@ -1,0 +1,34 @@
+RenkuMobileOS: map the frame buffer write combining (Normal non-cacheable)
+instead of as device memory, for the app_server copies and the console.
+
+diff --git a/src/add-ons/kernel/drivers/graphics/framebuffer/framebuffer.cpp b/src/add-ons/kernel/drivers/graphics/framebuffer/framebuffer.cpp
+index abdd71138d..581ab4027f 100644
+--- a/src/add-ons/kernel/drivers/graphics/framebuffer/framebuffer.cpp
++++ b/src/add-ons/kernel/drivers/graphics/framebuffer/framebuffer.cpp
+@@ -59,8 +59,11 @@ remap_frame_buffer(framebuffer_info& info, addr_t physicalBase, uint32 width,
+ 	addr_t base = physicalBase;
+ 	size_t size = bytesPerRow * height;
+ 
++	// write combining: the app_server copies whole lines into it, and as
++	// uncached (device) memory every store would wait for the bus
+ 	area_id area = map_physical_memory("framebuffer buffer", base,
+-		size, B_ANY_KERNEL_ADDRESS, B_READ_AREA | B_WRITE_AREA,
++		size, B_ANY_KERNEL_ADDRESS | B_WRITE_COMBINING_MEMORY,
++		B_READ_AREA | B_WRITE_AREA,
+ 		(void**)&frameBuffer);
+ 	if (area < 0)
+ 		return area;
+diff --git a/src/system/kernel/debug/frame_buffer_console.cpp b/src/system/kernel/debug/frame_buffer_console.cpp
+index cafc23f776..2409e3b404 100644
+--- a/src/system/kernel/debug/frame_buffer_console.cpp
++++ b/src/system/kernel/debug/frame_buffer_console.cpp
+@@ -488,7 +488,8 @@ frame_buffer_console_init_post_vm(kernel_args* args)
+ 	void* frameBuffer;
+ 	sConsole.area = map_physical_memory("frame buffer",
+ 		args->frame_buffer.physical_buffer.start,
+-		args->frame_buffer.physical_buffer.size, B_ANY_KERNEL_ADDRESS,
++		args->frame_buffer.physical_buffer.size,
++		B_ANY_KERNEL_ADDRESS | B_WRITE_COMBINING_MEMORY,
+ 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA | B_CLONEABLE_AREA,
+ 		&frameBuffer);
+ 	if (sConsole.area < 0)

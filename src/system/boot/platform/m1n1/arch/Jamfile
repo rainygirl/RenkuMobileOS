@@ -1,0 +1,55 @@
+SubDir HAIKU_TOP src system boot platform m1n1 arch ;
+
+# The EFI loader's arm64 sources, built exactly as in
+# src/system/boot/platform/efi/arch/arm64 but for the m1n1 boot target.
+
+local efiArchDir = [ FDirName $(HAIKU_TOP) src system boot platform efi arch arm64 ] ;
+
+SubDirHdrs $(efiArchDir) ;
+SubDirHdrs $(HAIKU_TOP) src system boot platform efi ;
+SubDirHdrs $(HAIKU_TOP) src system boot platform efi arch generic ;
+
+UseLibraryHeaders [ FDirName libfdt ] ;
+
+UsePrivateHeaders [ FDirName kernel platform ] ;
+UsePrivateHeaders [ FDirName kernel boot platform efi ] ;
+
+local platform ;
+for platform in [ MultiBootSubDirSetup m1n1 ] {
+	on $(platform) {
+		{
+			local defines = _BOOT_PLATFORM_EFI _BOOT_PLATFORM_M1N1 ;
+			defines = [ FDefines $(defines) ] ;
+			SubDirCcFlags $(defines) ;
+			SubDirC++Flags $(defines) -fno-rtti ;
+		}
+
+		local arch_src =
+			entry.S
+			transition.S
+			exceptions.S
+			cache.S
+			relocation_func.cpp
+			arch_acpi.cpp
+			arch_cache.cpp
+			arch_dtb.cpp
+			arch_mmu.cpp
+			arch_smp.cpp
+			arch_start.cpp
+			arch_timer.cpp
+			;
+
+		local generic_src =
+			generic_mmu.cpp
+			;
+
+		BootMergeObject boot_platform_m1n1_arch.o :
+			$(arch_src)
+			$(generic_src)
+			;
+
+		SEARCH on [ FGristFiles $(arch_src) ] = $(efiArchDir) ;
+		SEARCH on [ FGristFiles $(generic_src) ]
+			= [ FDirName $(HAIKU_TOP) src system boot platform efi arch generic ] ;
+	}
+}

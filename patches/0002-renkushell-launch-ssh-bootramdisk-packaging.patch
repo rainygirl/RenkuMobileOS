@@ -1,0 +1,118 @@
+diff --git a/build/jam/packages/Haiku b/build/jam/packages/Haiku
+index 322c68e972..09b3bf1ae5 100644
+--- a/build/jam/packages/Haiku
++++ b/build/jam/packages/Haiku
+@@ -141,6 +141,7 @@ AddNewDriversToPackage disk scsi :
+ 	scsi_disk
+ 	;
+ AddNewDriversToPackage disk virtual :
++	bootramdisk@arm64
+ 	ram_disk
+ 	virtio_block@arm,arm64,riscv64
+ 	;
+@@ -262,7 +263,13 @@ AddFilesToPackage :
+ 	runtime_loader
+ 	Deskbar
+ 	Tracker
++	RenkuMobileLauncher
+ 	;
++
++# RenkuMobileOS: ssh public keys baked in by the build/install script
++local renkuMobileKeys = <data!renkumobile>authorized_keys ;
++SEARCH on $(renkuMobileKeys) = [ FDirName $(HAIKU_TOP) data renkumobile ] ;
++AddFilesToPackage data renkumobile : $(renkuMobileKeys) ;
+ AddFilesToPackage bin :
+ 	$(SYSTEM_BIN)
+ 	consoled
+@@ -349,6 +356,7 @@ AddFilesToPackage data Terminal Themes : $(terminalThemes) ;
+ # boot module links
+ AddBootModuleSymlinksToPackage
+ 	acpi@x86,x86_64,arm64
++	bootramdisk@arm64
+ 	ahci
+ 	ata
+ 	ata_adapter
+diff --git a/data/launch/user b/data/launch/user
+index b0ef560292..083a5777ac 100644
+--- a/data/launch/user
++++ b/data/launch/user
+@@ -6,14 +6,9 @@ service x-vnd.Haiku-app_server {
+ target desktop {
+ 	env /system/boot/SetupEnvironment
+ 
+-	service x-vnd.Be-TRAK {
+-		launch /system/Tracker
+-		legacy
+-		on initial_volumes_mounted
+-	}
+-
+-	service x-vnd.Be-TSKB {
+-		launch /system/Deskbar
++	# RenkuMobileOS: the home screen replaces Tracker and Deskbar.
++	service x-vnd.RenkuMobile-Shell {
++		launch /system/RenkuMobileLauncher
+ 		on initial_volumes_mounted
+ 	}
+ 
+@@ -49,7 +44,7 @@ target desktop {
+ 	job first-login {
+ 		launch /bin/sh /system/boot/PostInstallScript "first login" ~/config/settings/first_login /boot/system/boot/first-login
+ 		if file_exists ~/config/settings/first_login
+-		requires x-vnd.Be-TSKB
++		requires x-vnd.RenkuMobile-Shell
+ 	}
+ 
+ 	job create-installer-link {
+@@ -75,17 +70,6 @@ target installer {
+ }
+ 
+ run {
+-	if {
+-		file_exists /system/bin/FirstBootPrompt
+-		or {
+-			not file_exists /boot/home/config/settings/Locale\ settings
+-			read_only
+-		}
+-	}
+-	then {
+-		first_boot
+-	}
+-	else {
+-		desktop
+-	}
++	# RenkuMobileOS has no first boot prompt: straight to the home screen.
++	desktop
+ }
+diff --git a/data/system/boot/SshdKeygen b/data/system/boot/SshdKeygen
+index 0620f1e31e..9d426bfbe2 100755
+--- a/data/system/boot/SshdKeygen
++++ b/data/system/boot/SshdKeygen
+@@ -10,4 +10,16 @@ mkdir -p /boot/system/var/run
+ [ -f "$dir/ssh_config" ] || cp /boot/system/data/openssh/ssh_config.default "$dir/ssh_config"
+ [ -f "$dir/ssh_host_rsa_key" ] || /boot/system/bin/ssh-keygen -A >/dev/null 2>&1
+ mkdir -p /boot/home/config/settings/ssh
++# RenkuMobileOS: keys baked in at build time (install script) are installed
++# once; keys added later on the device are left alone.
++keys=/boot/home/config/settings/ssh/authorized_keys
++baked=/boot/system/data/renkumobile/authorized_keys
++if [ -s "$baked" ]; then
++	touch "$keys"
++	while IFS= read -r line; do
++		[ -n "$line" ] || continue
++		grep -qxF "$line" "$keys" 2>/dev/null || echo "$line" >> "$keys"
++	done < "$baked"
++fi
++[ -f "$keys" ] && chmod 600 "$keys"
+ exit 0
+diff --git a/src/apps/Jamfile b/src/apps/Jamfile
+index c883cf7b07..1691806348 100644
+--- a/src/apps/Jamfile
++++ b/src/apps/Jamfile
+@@ -45,6 +45,7 @@ HaikuSubInclude powerstatus ;
+ HaikuSubInclude processcontroller ;
+ HaikuSubInclude pulse ;
+ HaikuSubInclude remotedesktop ;
++HaikuSubInclude renkushell ;
+ HaikuSubInclude resedit ;
+ HaikuSubInclude screenshot ;
+ HaikuSubInclude serialconnect ;

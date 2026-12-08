@@ -1,0 +1,18 @@
+RenkuMobileOS: BScreen::ReadBitmap() on a B_RGB30 front buffer (the
+iPhone panel) failed: ServerBitmap::ImportBits() has no RGB30 reader. The
+back buffer holds the same picture in B_RGB32; read that one.
+
+--- a/src/servers/app/drawing/DrawingEngine.cpp
++++ b/src/servers/app/drawing/DrawingEngine.cpp
+@@ -1377,6 +1377,11 @@
+ 	ASSERT_EXCLUSIVE_LOCKED();
+ 
+ 	RenderingBuffer* buffer = fGraphicsCard->FrontBuffer();
++	// RenkuMobileOS: the bitmap import cannot read a B_RGB30 front buffer
++	// (iPhone panels): the back buffer holds the same picture in B_RGB32
++	if (buffer != NULL && buffer->ColorSpace() == B_RGB30
++		&& fGraphicsCard->IsDoubleBuffered())
++		buffer = fGraphicsCard->BackBuffer();
+ 	if (buffer == NULL)
+ 		return B_ERROR;
+ 

@@ -1,0 +1,10 @@
+SubDir HAIKU_TOP src add-ons kernel drivers input apple_touch ;
+
+# RenkuMobileOS: iPhone X touch screen (spi1, HIDSPI), published as a tablet
+
+UsePrivateKernelHeaders ;
+UsePrivateHeaders input ;
+
+KernelAddon apple_touch :
+	apple_touch.cpp
+	;

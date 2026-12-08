@@ -1,0 +1,5 @@
+SubDir HAIKU_TOP src add-ons kernel drivers misc rmos_mmio ;
+
+KernelAddon rmos_mmio :
+	rmos_mmio.cpp
+	;

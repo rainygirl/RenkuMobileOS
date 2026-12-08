@@ -1,0 +1,13 @@
+SubDir HAIKU_TOP src apps renkushell ;
+
+UsePrivateHeaders app interface locale net shared ;
+
+Application RenkuMobileLauncher :
+	RenkuShell.cpp
+	Shade.cpp
+	Wallpaper.cpp
+	: be media translation $(TARGET_NETWORK_LIBS) libbnetapi.so [ TargetLibstdc++ ]
+	: RenkuShell.rdef
+;
+
+SubInclude HAIKU_TOP src bin renkumobile ;

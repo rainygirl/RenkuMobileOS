@@ -1,0 +1,35 @@
+SubDir HAIKU_TOP src bin renkumobile ;
+
+# RenkuMobileOS hardware bring-up tools
+
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel drivers misc rmos_mmio ;
+
+Application physmem : physmem.c ;
+Application fbthumb : fbthumb.c ;
+SubDirHdrs $(HAIKU_TOP) src apps renkushell ;
+Application volumekeys : volumekeys.cpp : be media $(TARGET_LIBSTDC++) ;
+Application touchprobe : touchprobe.c ;
+
+UsePrivateHeaders input ;
+Application tabletdump : tabletdump.cpp ;
+
+UsePrivateSystemHeaders ;
+Application settimezone : settimezone.cpp : be localestub $(TARGET_LIBSTDC++) ;
+Application dvfsctl : dvfsctl.cpp ;
+
+# hands Wi-Fi joins to the in-firmware supplicant (stands in for wpa_supplicant)
+UsePrivateHeaders net ;
+UseHeaders [ FDirName $(HAIKU_TOP) src libs compat freebsd_network ] : true ;
+UseHeaders [ FDirName $(HAIKU_TOP) src libs compat freebsd_wlan ] : true ;
+UseHeaders [ FDirName $(HAIKU_TOP) headers os add-ons network_settings ]
+	: true ;
+Application renku_supplicant : renku_supplicant.cpp
+	: be bnetapi $(TARGET_NETWORK_LIBS) $(TARGET_LIBSTDC++)
+	: renku_supplicant.rdef ;
+
+SubInclude HAIKU_TOP src add-ons kernel drivers misc rmos_mmio ;
+
+SubInclude HAIKU_TOP src add-ons kernel drivers input apple_touch ;
+SubInclude HAIKU_TOP src add-ons kernel drivers audio apple_speaker ;
+SubInclude HAIKU_TOP src add-ons input_server devices renku_keyboard ;
+SubInclude HAIKU_TOP src add-ons input_server filters renku_gestures ;

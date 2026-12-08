@@ -1,0 +1,117 @@
+diff --git a/headers/private/kernel/boot/interrupt_controller.h b/headers/private/kernel/boot/interrupt_controller.h
+index 082bbafbad..8df7482485 100644
+--- a/headers/private/kernel/boot/interrupt_controller.h
++++ b/headers/private/kernel/boot/interrupt_controller.h
+@@ -16,6 +16,7 @@
+ #define		INTC_KIND_OMAP3		"omap3"
+ #define		INTC_KIND_PXA		"pxa"
+ #define		INTC_KIND_SUN4I		"sun4i"
++#define		INTC_KIND_APPLE_AIC	"apple-aic"	// RenkuMobileOS, A11
+ 
+ 
+ enum { GICV2 = 2, GICV3 = 3, GICV4 = 4 };
+diff --git a/src/system/boot/platform/efi/arch/arm64/arch_dtb.cpp b/src/system/boot/platform/efi/arch/arm64/arch_dtb.cpp
+index c6daaa9be3..15682a651f 100644
+--- a/src/system/boot/platform/efi/arch/arm64/arch_dtb.cpp
++++ b/src/system/boot/platform/efi/arch/arm64/arch_dtb.cpp
+@@ -33,6 +33,7 @@ const struct supported_interrupt_controllers {
+ 	{"arm,gic-v3", INTC_KIND_GICV3},
+ 	{"ti,omap3-intc", INTC_KIND_OMAP3},
+ 	{"marvell,pxa-intc", INTC_KIND_PXA},
++	{"apple,aic", INTC_KIND_APPLE_AIC},
+ };
+ 
+ 
+diff --git a/src/system/kernel/arch/arm64/Jamfile b/src/system/kernel/arch/arm64/Jamfile
+index 4ff8f9fb01..b05866ffe2 100644
+--- a/src/system/kernel/arch/arm64/Jamfile
++++ b/src/system/kernel/arch/arm64/Jamfile
+@@ -26,6 +26,7 @@ KernelMergeObject kernel_arch_arm64.o :
+ 	arch_asm.S
+ 	arch_int_gicv2.cpp
+ 	arch_int_gicv3.cpp
++	arch_int_apple_aic.cpp
+ 	soc.cpp
+ 	acpi_irq_routing_table.cpp
+ 
+diff --git a/src/system/kernel/arch/arm64/arch_int.cpp b/src/system/kernel/arch/arm64/arch_int.cpp
+index 3b90cd9024..f52548cc30 100644
+--- a/src/system/kernel/arch/arm64/arch_int.cpp
++++ b/src/system/kernel/arch/arm64/arch_int.cpp
+@@ -25,6 +25,7 @@
+ 
+ #include "arch_int_gicv2.h"
+ #include "arch_int_gicv3.h"
++#include "arch_int_apple_aic.h"
+ #include "soc.h"
+ 
+ #define TRACE_ARCH_INT
+@@ -87,15 +88,26 @@ arch_int_init(kernel_args *args)
+ }
+ 
+ 
++static char sIntcKind[32];
++
++
+ status_t
+ arch_int_init_post_vm(kernel_args *args)
+ {
+ 	InterruptController *ic = NULL;
++	strlcpy(sIntcKind, args->arch_args.interrupt_controller.kind,
++		sizeof(sIntcKind));
+ 	if (strcmp(args->arch_args.interrupt_controller.kind, INTC_KIND_GICV2) == 0) {
+ 		ic = new(std::nothrow) GICv2InterruptController(
+ 			args->arch_args.interrupt_controller.regs1.start,
+ 			args->arch_args.interrupt_controller.regs2.start);
+ 	}
++	if (strcmp(args->arch_args.interrupt_controller.kind,
++			INTC_KIND_APPLE_AIC) == 0) {
++		ic = new(std::nothrow) AppleAICInterruptController(
++			args->arch_args.interrupt_controller.regs1.start,
++			args->arch_args.interrupt_controller.regs1.size);
++	}
+ 	if (strcmp(args->arch_args.interrupt_controller.kind, INTC_KIND_GICV3) == 0) {
+ 		ic = new(std::nothrow)
+ 			GICv3InterruptController(args->arch_args.interrupt_controller.regs1.start,
+@@ -126,7 +138,7 @@ arch_int_init_post_device_manager(struct kernel_args *args)
+ // TODO: reuse things from VMSAv8TranslationMap
+ 
+ 
+-static int page_bits = 12;
++static int page_bits = PAGE_SHIFT;
+ 
+ static uint64_t*
+ TableFromPa(phys_addr_t pa)
+@@ -145,7 +157,9 @@ fixup_entry(phys_addr_t ptPa, int level, addr_t va, bool wr)
+ 	uint64_t entrySize = 1UL << shift;
+ 	uint64_t entryMask = entrySize - 1;
+ 
+-	int index = (va >> shift) & tableMask;
++	// only the translated VA bits: with 16 KiB pages level 0 indexes just
++	// bit 47, and the all ones top of kernel addresses must not leak in
++	int index = ((va & ((1UL << 48) - 1)) >> shift) & tableMask;
+ 
+ 	uint64_t *pte = &TableFromPa(ptPa)[index];
+ 	uint64_t oldPte = atomic_get64((int64*)pte);
+@@ -282,7 +296,7 @@ do_sync_handler(iframe * frame)
+ 			bool write = (frame->esr & ISS_DATA_WnR) != 0;
+ 			bool known = false;
+ 
+-			int initialLevel = VMSAv8TranslationMap::CalcStartLevel(48, 12);
++			int initialLevel = VMSAv8TranslationMap::CalcStartLevel(48, PAGE_SHIFT);
+ 			phys_addr_t ptPa;
+ 			bool addrType = (frame->far & (1UL << 63)) != 0;
+ 			if (addrType)
+@@ -481,5 +495,12 @@ do_fiq_handler(iframe * frame)
+ 
+ 	InterruptScope scope(frame);
+ 
++	// RenkuMobileOS: on Apple SoCs the timers interrupt through FIQ
++	if (strcmp(sIntcKind, INTC_KIND_APPLE_AIC) == 0) {
++		AppleAICInterruptController::HandleFIQ();
++		after_exception();
++		return;
++	}
++
+ 	panic("do_fiq_handler");
+ }

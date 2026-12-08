@@ -1,0 +1,187 @@
+diff --git a/build/jam/ArchitectureRules b/build/jam/ArchitectureRules
+index f96c1a136f..77c0824804 100644
+--- a/build/jam/ArchitectureRules
++++ b/build/jam/ArchitectureRules
+@@ -261,7 +261,8 @@ rule KernelArchitectureSetup architecture
+ 
+ 		case arm64 :
+ 			HAIKU_KERNEL_PLATFORM ?= efi ;
+-			HAIKU_BOOT_TARGETS += efi ;
++			# RenkuMobileOS: m1n1 starts the loader as a Linux Image (iPhone X)
++			HAIKU_BOOT_TARGETS += efi m1n1 ;
+ 
+ 			# SOC's like allwinner need an offset to skip the hardcoded initial loader
+ 			HAIKU_BOOT_SDIMAGE_BEGIN = 4096 ; # in KiB
+@@ -395,8 +396,10 @@ rule KernelArchitectureSetup architecture
+ 			HAIKU_KERNEL_PIC_LINKFLAGS = -shared ;
+ 
+ 		case arm64 :
+-			HAIKU_KERNEL_PIC_LINKFLAGS += -z max-page-size=0x1000 ;
+-			HAIKU_KERNEL_ADDON_LINKFLAGS += -z max-page-size=0x1000 ;
++			# RenkuMobileOS: 64 KiB, so that text and data of kernel add-ons
++			# never share a page with 16 KiB pages (Apple A11)
++			HAIKU_KERNEL_PIC_LINKFLAGS += -z max-page-size=0x10000 ;
++			HAIKU_KERNEL_ADDON_LINKFLAGS += -z max-page-size=0x10000 ;
+ 			HAIKU_KERNEL_PIC_CCFLAGS = -fpic ;
+ 			HAIKU_KERNEL_PIC_LINKFLAGS = -shared ;
+ 
+@@ -510,6 +513,17 @@ rule KernelArchitectureSetup architecture
+ 				}
+ 				HAIKU_BOOT_$(bootTarget:U)_LDFLAGS = -Bstatic -Bsymbolic
+ 					-nostdlib -znocombreloc -no-undefined ;
++			case m1n1 :
++				# RenkuMobileOS: the EFI loader sources, PIC, run partly with
++				# the MMU off (hence strict alignment)
++				HAIKU_BOOT_$(bootTarget:U)_CCFLAGS += -fpic -fno-stack-protector
++					-fPIC -fshort-wchar -Wno-error=unused-variable -Wno-error=main
++					-mstrict-align ;
++				HAIKU_BOOT_$(bootTarget:U)_C++FLAGS += -fpic -fno-stack-protector
++					-fPIC -fshort-wchar -Wno-error=unused-variable -Wno-error=main
++					-mstrict-align ;
++				HAIKU_BOOT_$(bootTarget:U)_LDFLAGS = -Bstatic -Bsymbolic
++					-nostdlib -znocombreloc -no-undefined ;
+ 			case bios_ia32 :
+ 				# bios_ia32 is non-PIC
+ 				HAIKU_BOOT_$(bootTarget:U)_CCFLAGS += -fno-pic -march=pentium ;
+diff --git a/headers/private/kernel/arch/arm64/arch_kernel_args.h b/headers/private/kernel/arch/arm64/arch_kernel_args.h
+index 122cf232d7..4a28199c18 100644
+--- a/headers/private/kernel/arch/arm64/arch_kernel_args.h
++++ b/headers/private/kernel/arch/arm64/arch_kernel_args.h
+@@ -50,6 +50,10 @@ typedef struct {
+ 	uint32		num_cacheable_memory_ranges;
+ 	addr_range	cacheable_memory_range[MAX_CACHEABLE_MEMORY_RANGES];
+ 
++	// RenkuMobileOS: the initrd the m1n1 loader booted from (physical),
++	// published by the bootramdisk driver; size is 0 otherwise.
++	addr_range	boot_ramdisk;
++
+ } _PACKED arch_kernel_args;
+ 
+ #endif	/* KERNEL_ARCH_ARM64_KERNEL_ARGS_H */
+diff --git a/src/add-ons/kernel/drivers/disk/virtual/Jamfile b/src/add-ons/kernel/drivers/disk/virtual/Jamfile
+index 8c4d0f063f..0682980cc0 100644
+--- a/src/add-ons/kernel/drivers/disk/virtual/Jamfile
++++ b/src/add-ons/kernel/drivers/disk/virtual/Jamfile
+@@ -1,5 +1,6 @@
+ SubDir HAIKU_TOP src add-ons kernel drivers disk virtual ;
+ 
++SubInclude HAIKU_TOP src add-ons kernel drivers disk virtual bootramdisk ;
+ SubInclude HAIKU_TOP src add-ons kernel drivers disk virtual nbd ;
+ SubInclude HAIKU_TOP src add-ons kernel drivers disk virtual ram_disk ;
+ SubInclude HAIKU_TOP src add-ons kernel drivers disk virtual remote_disk ;
+diff --git a/src/system/boot/Jamfile b/src/system/boot/Jamfile
+index 689a6410e5..7c75e85bdd 100644
+--- a/src/system/boot/Jamfile
++++ b/src/system/boot/Jamfile
+@@ -99,6 +99,24 @@ actions BuildBiosLoader {
+ }
+ 
+ 
++#
++# m1n1 loader creation: a flat arm64 Linux Image (RenkuMobileOS)
++#
++rule BuildM1n1Loader {
++	local loader = $(1) ;
++	local bootLoader = $(2) ;
++	Depends $(loader) : $(bootLoader) ;
++	MakeLocateDebug $(loader) ;
++}
++
++actions BuildM1n1Loader
++{
++	$(RM) -f $(1)
++	$(TARGET_OBJCOPY_$(TARGET_KERNEL_ARCH)) -j .text -j .dynamic -j .data \
++		-j .rel* -j .rela* \
++		-j _haiku_revision --output-target=binary $(2) $(1)
++}
++
+ #
+ # EFI loader creation
+ #
+@@ -357,8 +375,8 @@ for platform in [ MultiBootSubDirSetup ] {
+ 			supportLibs += boot_zstd.a ;
+ 		}
+ 
+-		# efi loader needs to be shared.
+-		if $(TARGET_BOOT_PLATFORM) = efi {
++		# efi loader needs to be shared, and so does the m1n1 one built from it.
++		if $(TARGET_BOOT_PLATFORM) = efi || $(TARGET_BOOT_PLATFORM) = m1n1 {
+ 			ldflags += -shared ;
+ 			ldflags += -Map=$(TARGET_DEBUG_$(DEBUG)_LOCATE_TARGET)/efi.map ;
+ 		}
+@@ -456,6 +474,9 @@ for platform in [ MultiBootSubDirSetup ] {
+ 					: -Bstatic
+ 				;
+ 
++			case m1n1 :
++				BuildM1n1Loader haiku_loader.$(TARGET_BOOT_PLATFORM) : <revisioned>boot_loader_$(TARGET_BOOT_PLATFORM) ;
++
+ 			case riscv :
+ 				BuildBiosLoader haiku_loader.$(TARGET_BOOT_PLATFORM) : <revisioned>boot_loader_$(TARGET_BOOT_PLATFORM) ;
+ 
+diff --git a/src/system/boot/arch/arm64/Jamfile b/src/system/boot/arch/arm64/Jamfile
+index 314d77fa1b..fccb08adb1 100644
+--- a/src/system/boot/arch/arm64/Jamfile
++++ b/src/system/boot/arch/arm64/Jamfile
+@@ -23,7 +23,7 @@ local librootOsArchSources =
+ 	byteorder.S
+ ;
+ 
+-for platform in [ MultiBootSubDirSetup efi ] {
++for platform in [ MultiBootSubDirSetup efi m1n1 ] {
+ 	on $(platform) {
+ 		BootMergeObject [ FGristFiles boot_arch_$(TARGET_KERNEL_ARCH).o ] :
+ 			$(kernelGenericDriverSources)
+diff --git a/src/system/boot/platform/efi/devices.cpp b/src/system/boot/platform/efi/devices.cpp
+index ad59142afd..4e858968f0 100644
+--- a/src/system/boot/platform/efi/devices.cpp
++++ b/src/system/boot/platform/efi/devices.cpp
+@@ -401,9 +401,23 @@ platform_get_boot_partitions(struct stage2_args *args, Node *bootDevice,
+ }
+ 
+ 
++#ifdef _BOOT_PLATFORM_M1N1
++extern "C" void m1n1_get_boot_ramdisk(uint64* start, uint64* size);
++#endif
++
++
+ status_t
+ platform_register_boot_device(Node *device, disk_identifier* defaultDiskID)
+ {
++#ifdef _BOOT_PLATFORM_M1N1
++	// RenkuMobileOS: the boot volume is the initrd; the kernel finds it
++	// through the bootramdisk driver
++	uint64 ramdiskStart, ramdiskSize;
++	m1n1_get_boot_ramdisk(&ramdiskStart, &ramdiskSize);
++	gKernelArgs.arch_args.boot_ramdisk.start = ramdiskStart;
++	gKernelArgs.arch_args.boot_ramdisk.size = ramdiskSize;
++#endif
++
+ 	TRACE("%s: called\n", __func__);
+ 
+ 	// TODO is there no better way to identify network boot?
+diff --git a/src/system/kernel/arch/arm64/arch_platform.cpp b/src/system/kernel/arch/arm64/arch_platform.cpp
+index b7608b756e..3382c21046 100644
+--- a/src/system/kernel/arch/arm64/arch_platform.cpp
++++ b/src/system/kernel/arch/arm64/arch_platform.cpp
+@@ -13,6 +13,7 @@
+ void *gFDT = NULL;
+ phys_addr_t sACPIRootPointer = 0;
+ static addr_range sCacheableMemoryRanges[MAX_CACHEABLE_MEMORY_RANGES];
++static addr_range sBootRamdisk;
+ 
+ 
+ status_t
+@@ -43,6 +44,12 @@ arch_platform_init_post_vm(struct kernel_args *kernelArgs)
+ 			count * sizeof(addr_range));
+ 	}
+ 
++	// RenkuMobileOS: the m1n1 loader boots from an initrd held in RAM
++	if (kernelArgs->arch_args.boot_ramdisk.size != 0) {
++		sBootRamdisk = kernelArgs->arch_args.boot_ramdisk;
++		add_boot_item("RENKU_BOOT_RAMDISK", &sBootRamdisk, sizeof(sBootRamdisk));
++	}
++
+ 	return B_OK;
+ }
+ 

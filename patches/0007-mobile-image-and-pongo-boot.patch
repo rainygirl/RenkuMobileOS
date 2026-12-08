@@ -1,0 +1,103 @@
+diff --git a/build/jam/DefaultBuildProfiles b/build/jam/DefaultBuildProfiles
+index ef9a358f4c..0af80d6ae7 100644
+--- a/build/jam/DefaultBuildProfiles
++++ b/build/jam/DefaultBuildProfiles
+@@ -216,12 +216,17 @@ rule DefineDefaultBuildProfiles
+ 			# CJK glyphs, without which Korean/Japanese/Chinese draw as boxes.
+ 			# All are prebuilt for arm64 and published in RENKU Apps -- webkit
+ 			# is a full browser engine, not something this build compiles.
++			# RenkuMobileOS (RENKU_MOBILE = 1 in UserBuildConfig) leaves the
++			# browser and the image translators built on its libraries out:
++			# the whole system image has to fit PongoOS' 128 MiB upload.
+ 			if $(TARGET_PACKAGING_ARCH) = arm64 {
++				AddHaikuImageSystemPackages noto_sans_cjk_kr ;
++			}
++			if $(TARGET_PACKAGING_ARCH) = arm64 && $(RENKU_MOBILE) != 1 {
+ 				AddHaikuImageSystemPackages
+ 					dav1d
+ 					haikuwebkit
+ 					libavif1.0
+-					noto_sans_cjk_kr
+ 					sqlite3
+ 					webpositive
+ 					;
+@@ -244,7 +249,7 @@ rule DefineDefaultBuildProfiles
+ 			# R AppMarket: so pkgman install's own GUI is on the image from
+ 			# first boot instead of needing itself installed by hand first.
+ 			# Published in RENKU Apps, like curl/gzip/tar/wget above.
+-			if $(TARGET_PACKAGING_ARCH) = arm64 {
++			if $(TARGET_PACKAGING_ARCH) = arm64 && $(RENKU_MOBILE) != 1 {
+ 				AddHaikuImageSystemPackages
+ 					rappmarket
+ 					;
+@@ -257,7 +262,7 @@ rule DefineDefaultBuildProfiles
+ 			# HaikuPorts does not publish as -devel packages for this tree to
+ 			# build against; the package is prebuilt against the copies the
+ 			# image already has (haikuwebkit, libavif1.0), like webpositive.
+-			if $(TARGET_PACKAGING_ARCH) = arm64 {
++			if $(TARGET_PACKAGING_ARCH) = arm64 && $(RENKU_MOBILE) != 1 {
+ 				AddHaikuImageSystemPackages
+ 					renku_imagetranslators
+ 					;
+diff --git a/build/jam/images/definitions/minimum b/build/jam/images/definitions/minimum
+index 7d742c6638..309e896334 100644
+--- a/build/jam/images/definitions/minimum
++++ b/build/jam/images/definitions/minimum
+@@ -185,6 +185,14 @@ SYSTEM_PREFERENCES = [ FFilterByBuildFeatures
+ 
+ SYSTEM_DEMOS = ;
+ 
++# RenkuMobileOS: of the applications only Terminal stays; the preferences
++# are the phone's settings.
++if $(RENKU_MOBILE) = 1 {
++	SYSTEM_APPS = Terminal ;
++	DESKBAR_APPLICATIONS = Terminal ;
++	DESKBAR_DESKTOP_APPLETS = ;
++}
++
+ 
+ rule HaikuImageGetSystemLibs
+ {
+diff --git a/build/jam/packages/Haiku b/build/jam/packages/Haiku
+index 59e4da4be0..7246e10107 100644
+--- a/build/jam/packages/Haiku
++++ b/build/jam/packages/Haiku
+@@ -536,6 +536,7 @@ for linkTarget in $(DESKBAR_PREFERENCES) {
+ 		: $(linkTarget) ;
+ }
+ 
++if $(RENKU_MOBILE) != 1 {
+ # "Demo" links
+ AddDirectoryToPackage data deskbar menu Demos
+ 	: deskbar-demos.rdef ;
+@@ -543,6 +544,7 @@ for linkTarget in $(SYSTEM_DEMOS) {
+ 	AddSymlinkToPackage data deskbar menu Demos
+ 		: ../../../../demos/$(linkTarget) : $(linkTarget) ;
+ }
++}
+ 
+ # Deskbar menu entries file
+ AddFilesToPackage data deskbar : <deskbar>menu_entries ;
+diff --git a/src/system/boot/platform/efi/arch/arm64/arch_cache.cpp b/src/system/boot/platform/efi/arch/arm64/arch_cache.cpp
+index 097d72c191..03cfef6181 100644
+--- a/src/system/boot/platform/efi/arch/arm64/arch_cache.cpp
++++ b/src/system/boot/platform/efi/arch/arm64/arch_cache.cpp
+@@ -8,10 +8,18 @@
+ #include "aarch64.h"
+ 
+ 
++#ifdef _BOOT_PLATFORM_M1N1
++extern "C" void m1n1_clean_dcache_all();
++#endif
++
++
+ void
+ arch_cache_disable()
+ {
+ 	if (arch_mmu_cache_enabled()) {
++#ifdef _BOOT_PLATFORM_M1N1
++		m1n1_clean_dcache_all();
++#endif
+ 		uint64 sctlr = _arch_mmu_get_sctlr();
+ 		sctlr &= ~(SCTLR_M | SCTLR_C | SCTLR_I);
+ 		_arch_mmu_set_sctlr(sctlr);

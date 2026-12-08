@@ -1,0 +1,8 @@
+SubDir HAIKU_TOP src add-ons input_server devices renku_keyboard ;
+
+# RenkuMobileOS: on-screen keyboard (an input_server keyboard device)
+
+Addon <input>renku_keyboard :
+	RenkuKeyboard.cpp
+	: be input_server [ TargetLibstdc++ ]
+;
