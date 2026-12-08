@@ -38,7 +38,10 @@ It does everything in order:
    `firmware/`. This runs only the first time: it downloads about 5 GB, the
    system volume. The firmware is Apple's, so it is not in this repository.
 2. Builds the system image in Docker (`out/renku.img.gz`) and the D221
-   device tree.
+   device tree. The first build downloads the Haiku packages it uses
+   (about 590 MB, from this repository's
+   [packages-1 release](https://github.com/rainygirl/RenkuMobileOS/releases/tag/packages-1))
+   and builds the arm64 cross compiler, which takes a while.
 3. Asks you to put the phone in DFU mode (side + volume down), boots it
    through checkm8 (palera1n) and PongoOS, and sends the image.
 4. Waits for the phone's USB network and sets up the host side, which asks

@@ -39,6 +39,10 @@ CONTAINER=${CONTAINER:-renkumobile-builder}
 RENKU_SOURCE=${RENKU_SOURCE:-https://github.com/RenkuOS/Source.git}
 RENKU_COMMIT=${RENKU_COMMIT:-8484655099}
 BUILDTOOLS_COMMIT=${BUILDTOOLS_COMMIT:-33d46bf5c3}
+# Haiku packages the image is built from (HAIKU_NO_DOWNLOADS: HaikuPorts
+# does not have the arm64 bootstrap packages): a release of this repository
+PACKAGES_URL=${PACKAGES_URL:-https://github.com/rainygirl/RenkuMobileOS/releases/download/packages-1/renkumobile-packages-arm64.tar}
+PACKAGES_SHA256=8031faf9c1a8bf07e9b31159439f401eba4cd38dd1e05705f3a49af97b7e247f
 JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 8)}
 
 key=${SSH_PUBKEY:-}
@@ -132,6 +136,16 @@ if [ -f "$WIFI_CONF" ]; then
 		wifiNetwork=1
 	fi
 fi
+
+# the packages, into generated.arm64/download, once
+ctr "set -e; mkdir -p /root/rmos/generated.arm64
+	[ -f /root/rmos/.packages-$PACKAGES_SHA256 ] && exit 0
+	echo 'downloading packages'
+	wget -q -O /root/rmos/packages.tar '$PACKAGES_URL'
+	echo '$PACKAGES_SHA256  /root/rmos/packages.tar' | sha256sum -c --quiet
+	tar xf /root/rmos/packages.tar -C /root/rmos/generated.arm64 --no-same-owner
+	rm /root/rmos/packages.tar
+	touch /root/rmos/.packages-$PACKAGES_SHA256"
 
 # configure once (builds the arm64 cross compiler), then the image
 ctr "set -e; cd /root/rmos; mkdir -p generated.arm64; cd generated.arm64

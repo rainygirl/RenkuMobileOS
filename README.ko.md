@@ -37,7 +37,9 @@ macOS나 Linux에서 iPhone X를 USB로 연결하고 명령 하나로 설치합�
    처음 한 번만 실행되며, 시스템 볼륨 약 5 GB를 내려받습니다. 펌웨어는
    Apple의 것이므로 이 저장소에는 들어 있지 않습니다.
 2. Docker에서 시스템 이미지(`out/renku.img.gz`)와 D221 디바이스 트리를
-   빌드합니다.
+   빌드합니다. 첫 빌드 때는 빌드에 쓰는 Haiku 패키지(약 590 MB, 이 저장소의
+   [packages-1 릴리스](https://github.com/rainygirl/RenkuMobileOS/releases/tag/packages-1))를
+   내려받고 arm64 크로스 컴파일러를 빌드하므로 시간이 걸립니다.
 3. 폰을 DFU 모드(측면 + 볼륨 다운)로 넣으라고 안내한 뒤, checkm8
    (palera1n)과 PongoOS로 부팅하고 이미지를 보냅니다.
 4. 폰의 USB 네트워크를 기다렸다가 호스트 쪽을 설정합니다. 이때 sudo를
