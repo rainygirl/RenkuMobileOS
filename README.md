@@ -46,9 +46,16 @@ It does everything in order:
    through checkm8 (palera1n) and PongoOS, and sends the image.
 4. Waits for the phone's USB network and sets up the host side, which asks
    for sudo. When it prints `ready`, the phone is at `ssh baron@10.42.0.1`.
+5. The first time only: touch needs this phone's own calibration, which is
+   in the device tree iBoot boots it with. The first boot has no touch:
+   the script reads that device tree from the phone over SSH, makes the
+   touch firmware from it and the IPSW's `Firmware/D221_Multitouch.im4p`
+   (`tools/mtfw.py`, into `firmware/multitouch/d221.rmtf`), and rebuilds
+   the image. Run `./install.sh` again and the phone boots with touch.
+   `NO_TOUCH=1` skips this.
 
-After the first run the firmware and the image are reused: running
-`./install.sh` again only boots the phone. `./install.sh --qemu` boots the
+After that the firmware and the image are reused: running `./install.sh`
+again only boots the phone. `./install.sh --qemu` boots the
 same build in QEMU instead.
 
 ### What you need
@@ -63,13 +70,10 @@ same build in QEMU instead.
 
 - **Wi-Fi at boot:** put `WIFI_SSID=...` and `WIFI_PASSWORD=...` in
   `local/wifi.conf`. That file stays local.
-- **R World Radio:** a checkout of
-  [rworldradio](https://github.com/rainygirl/rworldradio) at
-  `local/rworldradio` puts the radio into the image.
-- **Touch:** the touch firmware is made from the IPSW's
-  `Firmware/D221_Multitouch.im4p` and the device tree of the running phone,
-  using `tools/mtfw.py`, into `firmware/multitouch/d221.rmtf`. Then run
-  `./install.sh` again.
+- **R World Radio:** the build clones
+  [rworldradio](https://github.com/rainygirl/rworldradio) into
+  `local/rworldradio` and puts its RenkuMobileOS edition into the image.
+  `NO_RADIO=1` leaves it out.
 
 ## Using it
 

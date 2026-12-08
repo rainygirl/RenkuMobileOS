@@ -19,6 +19,13 @@
 # SSH: the phone is a USB Ethernet (CDC-ECM) gadget at 10.42.0.1; this
 # script gives the host side 10.42.0.2 (asks for sudo) once it shows up.
 #
+# Touch: the touch controller's firmware is Apple's too, and it needs this
+# phone's own calibration, which iBoot puts in the device tree it boots
+# with. The first run boots without touch, reads that device tree from the
+# phone over SSH, makes firmware/multitouch/d221.rmtf from it and the IPSW's
+# Firmware/D221_Multitouch.im4p (tools/mtfw.py) and builds it into the
+# image: the next ./install.sh boots with touch. NO_TOUCH=1 skips that.
+#
 # Host needs: palera1n, python3 with pyusb, git, dtc, clang (as a C
 # preprocessor), Docker (or DOCKER_HOST) for build.sh.
 set -euo pipefail
@@ -27,7 +34,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$HERE/out
 WORK=$HERE/work
 LINUX_REPO=${LINUX_REPO:-https://github.com/HoolockLinux/linux.git}
-LINUX_BRANCH=${LINUX_BRANCH:-hoolock}
+LINUX_COMMIT=${LINUX_COMMIT:-6831bc701a6ce059e71e5aaa9488c9195bea6927}
 IPSW_DEVICE=${IPSW_DEVICE:-iPhone10,6}
 WIFI_NVRAM=${WIFI_NVRAM:-P-herculesk_M-GINS_V-m__m-5.3.txt}
 DTB_NAME=${DTB_NAME:-t8015-d221}
@@ -76,7 +83,9 @@ fi
 
 # the image has to carry the firmware once there is one
 if [ ! -f "$OUT/haiku_loader.m1n1" ] || [ ! -f "$OUT/renku.img.gz" ] \
-	|| { [ -f "$FW/brcmfmac4357-pcie.bin" ] && [ ! -f "$OUT/.wifi" ]; }; then
+	|| { [ -f "$FW/brcmfmac4357-pcie.bin" ] && [ ! -f "$OUT/.wifi" ]; } \
+	|| { [ -f "$HERE/firmware/multitouch/d221.rmtf" ] \
+		&& [ ! -f "$OUT/.touch" ]; }; then
 	say "building RenkuMobileOS"
 	"$HERE/build.sh"
 fi
@@ -95,10 +104,13 @@ if [ ! -f "$DTB" ]; then
 	say "building $DTB_NAME.dtb"
 	L=$WORK/linux
 	if [ ! -d "$L" ]; then
-		git clone -q --depth 1 --filter=blob:none --sparse \
-			-b "$LINUX_BRANCH" "$LINUX_REPO" "$L"
+		git init -q "$L"
+		git -C "$L" remote add origin "$LINUX_REPO"
 		git -C "$L" sparse-checkout set arch/arm64/boot/dts/apple \
 			include/dt-bindings scripts/dtc/include-prefixes
+		git -C "$L" fetch -q --depth 1 --filter=blob:none origin \
+			"$LINUX_COMMIT"
+		git -C "$L" checkout -q FETCH_HEAD
 	fi
 	src=$L/arch/arm64/boot/dts/apple/$DTB_NAME.dts
 	[ -f "$src" ] || { echo "$src missing: set DTB=/path/to/$DTB_NAME.dtb"; exit 1; }
@@ -190,3 +202,29 @@ for _ in $(seq 60); do
 	sleep 1
 done
 say "ready: ssh baron@10.42.0.1"
+
+# touch firmware, once: needs this phone's device tree (see the top)
+TOUCH_FW=$HERE/firmware/multitouch/d221.rmtf
+if [ -z "${NO_TOUCH:-}" ] && [ ! -f "$TOUCH_FW" ]; then
+	say "making the touch firmware from this phone's device tree"
+	mt=$WORK/D221_Multitouch.im4p
+	if [ ! -f "$mt" ]; then
+		url=${IPSW_URL:-$(python3 "$HERE/tools/ipsw.py" url "$IPSW_DEVICE")}
+		python3 "$HERE/tools/ipsw.py" get "$url" \
+			Firmware/D221_Multitouch.im4p "$mt"
+	fi
+	# the phone's host key is new on every boot
+	phone() { ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+		-o LogLevel=ERROR baron@10.42.0.1 "$@"; }
+	# the loader logs where iBoot's device tree is and keeps it
+	read -r adt size < <(phone 'grep -m1 "ADT at" /boot/system/var/log/syslog' \
+		| sed -n 's/.*ADT at \(0x[0-9a-f]*\) (\([0-9]*\) bytes).*/\1 \2/p')
+	[ -n "${adt:-}" ] || { echo "the phone's log has no device tree address"; exit 1; }
+	phone /boot/system/non-packaged/bin/physmem read "$adt" "$size" \
+		> "$WORK/d221.adt"
+	mkdir -p "$(dirname "$TOUCH_FW")"
+	python3 "$HERE/tools/mtfw.py" "$mt" "$WORK/d221.adt" "$TOUCH_FW"
+	say "building the touch firmware into the image"
+	"$HERE/build.sh"
+	say "done: run ./install.sh again to boot with touch"
+fi

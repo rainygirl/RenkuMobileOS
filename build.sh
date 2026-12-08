@@ -26,11 +26,12 @@
 # driver. Apple's as well.
 #
 # Env: RWORLDRADIO (default local/rworldradio), a checkout of
-#      github.com/rainygirl/rworldradio: its prebuilt arm64 RenkuMobileOS
+#      github.com/rainygirl/rworldradio (cloned there when missing;
+#      NO_RADIO=1 leaves the radio out): its prebuilt arm64 RenkuMobileOS
 #      edition (renkumobileos/dist/arm64, built with its
 #      tools/cross-build.sh; else the desktop renkuos/ one) goes in as
 #      /boot/system/non-packaged/apps/RWorldRadio, the station list as
-#      ~/config/non-packaged/data/RWorldRadio. Optional.
+#      ~/config/non-packaged/data/RWorldRadio.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -95,6 +96,12 @@ if [ -f "$HERE/firmware/multitouch/d221.rmtf" ]; then
 fi
 radio=
 RWORLDRADIO=${RWORLDRADIO:-$HERE/local/rworldradio}
+if [ -z "${NO_RADIO:-}" ] && [ ! -d "$RWORLDRADIO" ]; then
+	echo "cloning rworldradio"
+	git clone -q --depth 1 --filter=blob:none --sparse \
+		https://github.com/rainygirl/rworldradio.git "$RWORLDRADIO"
+	git -C "$RWORLDRADIO" sparse-checkout set renkumobileos shared/data
+fi
 ctr 'rm -rf /root/rmos/rworldradio'
 radio_bin=
 for edition in renkumobileos renkuos; do
@@ -197,4 +204,5 @@ docker cp "$CONTAINER":/root/rmos/generated.arm64/objects/haiku/arm64/release/sy
 docker cp "$CONTAINER":/root/rmos/generated.arm64/haiku-minimum-anyboot.iso "$OUT"/rmos-live.iso
 docker cp "$CONTAINER":/root/rmos/renku.img.gz "$OUT"/
 if [ -n "$wifi" ]; then touch "$OUT/.wifi"; else rm -f "$OUT/.wifi"; fi
+if [ -n "$touch" ]; then touch "$OUT/.touch"; else rm -f "$OUT/.touch"; fi
 ls -l "$OUT"

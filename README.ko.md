@@ -45,9 +45,16 @@ macOS나 Linux에서 iPhone X를 USB로 연결하고 명령 하나로 설치합�
 4. 폰의 USB 네트워크를 기다렸다가 호스트 쪽을 설정합니다. 이때 sudo를
    묻습니다. `ready`가 출력되면 `ssh baron@10.42.0.1`로 폰에 접속할 수
    있습니다.
+5. 처음 한 번만: 터치에는 폰마다 다른 보정값이 필요하고, 이 값은 iBoot가
+   부팅할 때 넘기는 디바이스 트리에 들어 있습니다. 그래서 첫 부팅에서는
+   터치가 되지 않습니다. 스크립트가 SSH로 폰에서 그 디바이스 트리를 읽고,
+   IPSW의 `Firmware/D221_Multitouch.im4p`와 함께 터치 펌웨어를 만든 뒤
+   (`tools/mtfw.py`, `firmware/multitouch/d221.rmtf`) 이미지를 다시
+   빌드합니다. `./install.sh`를 한 번 더 실행하면 터치가 되는 상태로
+   부팅합니다. `NO_TOUCH=1`이면 이 단계를 건너뜁니다.
 
-처음 실행한 뒤에는 펌웨어와 이미지를 재사용합니다. `./install.sh`를 다시
-실행하면 폰 부팅만 합니다. `./install.sh --qemu`는 같은 빌드를 QEMU에서
+그 뒤로는 펌웨어와 이미지를 재사용합니다. `./install.sh`를 다시 실행하면
+폰 부팅만 합니다. `./install.sh --qemu`는 같은 빌드를 QEMU에서
 부팅합니다.
 
 ### 필요한 것
@@ -61,12 +68,10 @@ macOS나 Linux에서 iPhone X를 USB로 연결하고 명령 하나로 설치합�
 
 - **부팅 시 Wi-Fi:** `local/wifi.conf`에 `WIFI_SSID=...`와
   `WIFI_PASSWORD=...`를 넣습니다. 이 파일은 로컬에만 남습니다.
-- **R World Radio:** [rworldradio](https://github.com/rainygirl/rworldradio)를
-  `local/rworldradio`에 체크아웃해 두면 라디오가 이미지에 들어갑니다.
-- **터치:** 터치 펌웨어는 IPSW의 `Firmware/D221_Multitouch.im4p`와 실행 중인
-  폰의 디바이스 트리로 `tools/mtfw.py`를 사용해
-  `firmware/multitouch/d221.rmtf`에 만듭니다. 그다음 `./install.sh`를 다시
-  실행합니다.
+- **R World Radio:** 빌드할 때
+  [rworldradio](https://github.com/rainygirl/rworldradio)를
+  `local/rworldradio`에 받아 RenkuMobileOS판을 이미지에 넣습니다.
+  `NO_RADIO=1`이면 넣지 않습니다.
 
 ## 사용법
 
